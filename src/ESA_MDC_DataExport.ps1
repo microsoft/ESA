@@ -1,4 +1,549 @@
-# Version 1.1
+﻿# Version 1.2
+#Requires -Version 7.0
+[CmdletBinding()]
+param(
+    [string] $ParameterFile,
+    [ValidateSet('AzureCloud', 'AzureUSGovernment')] [string] $CloudEnvironment = 'AzureCloud',
+    [switch] $All,
+    [switch] $MDC,
+    [switch] $MCSB,
+    [switch] $RISK,
+    [Parameter(DontShow)] [hashtable] $AllRunState,
+    [string] $TenantId,
+    [string] $ExpectedAccount,
+    [string] $OutputFolder
+)
+
+function Get-EsaExportModuleCache {
+    $base=if($IsWindows){$env:LOCALAPPDATA}elseif($env:XDG_DATA_HOME){$env:XDG_DATA_HOME}else{Join-Path (Join-Path $HOME '.local') 'share'}
+    if([string]::IsNullOrWhiteSpace($base) -or -not(Split-Path -Path $base -IsAbsolute) -or $base -match '(?:^|[\\/])\.\.?(?:[\\/]|$)'){
+        throw 'A valid absolute local application-data path is required for component installation.'
+    }
+    $root=Join-Path (Join-Path (Join-Path $base 'ESA') 'PowerShell') 'Modules'
+    if($root -match '(?i)(?:^|[\\/])OneDrive(?:[ -][^\\/]*)?(?:[\\/]|$)' -or ($IsWindows -and $root -match '^[\\/]{2}')){
+        throw 'Component installation requires a local, non-OneDrive directory; no fallback location was used.'
+    }
+    foreach($syncRoot in @($env:OneDrive,$env:OneDriveCommercial,$env:OneDriveConsumer)){
+        if([string]::IsNullOrWhiteSpace($syncRoot)){continue}
+        $normalized=$syncRoot.TrimEnd([char]92,[char]47)
+        if($root.Equals($normalized,[StringComparison]::OrdinalIgnoreCase) -or $root.StartsWith($normalized+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)){
+            throw 'The component cache resolves inside a OneDrive sync root; no files were downloaded.'
+        }
+    }
+    $ancestor=$root
+    while($ancestor){
+        if(Test-Path -LiteralPath $ancestor){
+            $item=Get-Item -LiteralPath $ancestor -Force -ErrorAction Stop
+            if(-not $item.PSIsContainer -or (Get-EsaExportProperty $item 'LinkType') -in @('Junction','SymbolicLink')){
+                throw 'The component cache must use ordinary local directories, not files or redirected links.'
+            }
+        }
+        $ancestor=Split-Path -Path $ancestor -Parent
+    }
+    return $root
+}
+
+function Import-EsaExportModule {
+    param([string] $Name, [string] $MinimumVersion, [switch] $WindowsCompatibility, [string] $LogPath)
+    $loaded=@(Get-Module -Name $Name | Where-Object { -not $MinimumVersion -or $_.Version -ge $MinimumVersion })
+    if ($loaded.Count -and -not $WindowsCompatibility) {
+        if($LogPath){"Component ready: $Name; version=$($loaded[0].Version); reused=True"|Add-Content -LiteralPath $LogPath -Encoding utf8}
+        return $loaded[0]
+    }
+    if ($WindowsCompatibility -and (-not $IsWindows -or $ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage')) {
+        throw "The $Name component requires a supported Windows PowerShell compatibility host."
+    }
+    $cache=Get-EsaExportModuleCache
+    $cachePrefix=$cache.TrimEnd([char]92,[char]47)+[IO.Path]::DirectorySeparatorChar
+    $modulePaths=@($env:PSModulePath -split [IO.Path]::PathSeparator)
+    if($modulePaths -notcontains $cache){$env:PSModulePath=if([string]::IsNullOrWhiteSpace($env:PSModulePath)){$cache}else{$cache+[IO.Path]::PathSeparator+$env:PSModulePath}}
+    $preference=@(@{Expression={([string](Get-EsaExportProperty $_ 'Path')).StartsWith($cachePrefix,[StringComparison]::OrdinalIgnoreCase)};Descending=$true},@{Expression='Version';Descending=$true})
+    $available=@(Get-Module -ListAvailable -Name $Name | Where-Object { -not $MinimumVersion -or $_.Version -ge $MinimumVersion } | Sort-Object -Property $preference)
+    if (-not $available.Count) {
+        Write-Host "Installing missing component: $Name..." -ForegroundColor Cyan
+        $null=New-Item -ItemType Directory -Path $cache -Force -ErrorAction Stop
+        $save=@{Name=$Name;Repository='PSGallery';LiteralPath=$cache;Force=$true;AcceptLicense=$true;ErrorAction='Stop'}
+        if ($MinimumVersion) { $save.MinimumVersion=$MinimumVersion }
+        Save-Module @save
+        $available=@(Get-Module -ListAvailable -Name $Name | Where-Object {
+            (-not $MinimumVersion -or $_.Version -ge $MinimumVersion) -and
+            ([string](Get-EsaExportProperty $_ 'Path')).StartsWith($cachePrefix,[StringComparison]::OrdinalIgnoreCase)
+        } | Sort-Object Version -Descending)
+        if (-not $available.Count) { throw "Component $Name was not made available in the local cache. No fallback installation was attempted." }
+    }
+    $import=@{Name=$available[0].Path;Global=$true;PassThru=$true;ErrorAction='Stop'}
+    if (-not $import.Name) { $import.Name=$Name }
+    if ($WindowsCompatibility) { $import.UseWindowsPowerShell=$true; $import.WarningAction='SilentlyContinue' }
+    $module=Import-Module @import
+    if ($LogPath) { "Component ready: $Name; version=$($available[0].Version); WindowsCompatibility=$WindowsCompatibility" | Add-Content -LiteralPath $LogPath -Encoding utf8 }
+    return $module
+}
+
+function Get-ExportFileName {
+    param([string]$Path)
+    return ($Path -split '[\\/]')[-1]
+}
+
+function Get-ExportBaseName {
+    param([string]$Path)
+    return ((Get-ExportFileName $Path) -replace '\.[^.]*$', '')
+}
+
+function Test-ExportPathRooted {
+    param([string]$Path)
+    return $Path -match '^(?:[A-Za-z]:|[\\/])'
+}
+
+function Get-EsaExportOutputNames {
+    param($Configuration)
+    $mode = [string](Get-EsaExportProperty $Configuration 'Mode')
+    $query = Get-ExportFileName ([string](Get-EsaExportProperty $Configuration 'QueryFile'))
+    $primary = if ($mode -ieq 'RiskBased') { 'Export_MDC_RiskBased_Recommendations.csv' }
+        elseif ($query -match '^MCSB') { 'Export_MCSB_Compliance.csv' }
+        else { 'Export_MDC_Recommendations.csv' }
+    return @{
+        Primary = $primary
+        AttackPaths = 'Export_MDC_AttackPaths.csv'
+        CspmPlans = 'Export_MDC_CSPMPlans.csv'
+        DefenderPlans = 'Export_Defender_Plans.csv'
+        LicenseInventory = 'Export_License_Inventory.csv'
+    }
+}
+
+function Get-EsaCspmSubscriptionPlans {
+    param([string[]]$SubscriptionIds)
+    $query = "securityresources | where type =~ 'microsoft.security/pricings' and name =~ 'CloudPosture' | where id =~ strcat('/subscriptions/', subscriptionId, '/providers/Microsoft.Security/pricings/CloudPosture') | project id, subscriptionId, cloudPosturePricingTier=tostring(properties.pricingTier)"
+    $requested = @($SubscriptionIds | ForEach-Object { $_.Trim().ToLowerInvariant() } | Sort-Object -Unique)
+    for ($offset = 0; $offset -lt $requested.Count; $offset += 1000) {
+        $last = $offset + 999
+        if ($last -ge $requested.Count) { $last = $requested.Count - 1 }
+        $chunk = @($requested[$offset..$last])
+        $capturedAt = (Get-Date).ToUniversalTime().ToString('o')
+        $bySubscription = @{}
+        $failed = $false
+        try {
+            $skip = 0
+            do {
+                $queryParameters = @{ Subscription=$chunk; Query=$query; First=1000; ErrorAction='Stop' }
+                if ($skip -gt 0) { $queryParameters.Skip = $skip }
+                $response = Search-AzGraph @queryParameters
+                if ($null -eq $response) { throw 'The CloudPosture query returned no response object.' }
+                $data = if ($response.PSObject.Properties.Name -contains 'Data') { @($response.Data) } else { @($response) }
+                if ($data.Count -gt 1000) { throw 'The CloudPosture page exceeded the requested page size.' }
+                foreach ($item in $data) {
+                    $key = ([string]$item.subscriptionId).Trim().ToLowerInvariant()
+                    if ($key -notin $chunk -or $bySubscription.ContainsKey($key)) { throw 'CloudPosture evidence has an out-of-scope or duplicate subscription.' }
+                    $tier = if ($item.PSObject.Properties.Name -contains 'cloudPosturePricingTier') { ([string]$item.cloudPosturePricingTier).Trim() } else { '' }
+                    $bySubscription[$key] = $tier
+                }
+                $truncated = $response.PSObject.Properties.Name -contains 'ResultTruncated' -and [string]$response.ResultTruncated -ieq 'true'
+                if ($truncated -and $data.Count -lt 1000) { throw 'The CloudPosture response was truncated before the expected page boundary.' }
+                $skip += 1000
+            } while ($data.Count -eq 1000)
+        } catch {
+            $failed = $true
+            $bySubscription = @{}
+            Write-Warning ("CloudPosture plan evidence unavailable for {0} subscription(s): {1}" -f $chunk.Count, $_.Exception.Message)
+        }
+        foreach ($subscription in $chunk) {
+            $tier = if ($bySubscription.ContainsKey($subscription)) { $bySubscription[$subscription] } else { '' }
+            $state = if ($tier -ieq 'Standard') { 'Enabled' } elseif ($tier -ieq 'Free') { 'Disabled' } else { 'Unknown' }
+            $evidence = if ($failed) { 'QueryFailed' } elseif (-not $bySubscription.ContainsKey($subscription)) { 'NoPricingRecord' } elseif ($state -eq 'Unknown') { 'UnrecognizedPricingTier' } else { 'PricingRecord' }
+            New-Object -TypeName PSObject -Property ([ordered]@{
+                subscriptionId = $subscription
+                cloudPosturePricingTier = $tier
+                cspmPlanState = $state
+                planEvidence = $evidence
+                capturedAtUtc = $capturedAt
+            })
+        }
+    }
+}
+
+function Get-ResourceGraphErrorCode {
+    param([Parameter(Mandatory)] $ErrorRecord)
+
+    $rawContent = $null
+    if ($ErrorRecord.Exception -and $ErrorRecord.Exception.PSObject.Properties['Response'] `
+        -and $ErrorRecord.Exception.Response -and $ErrorRecord.Exception.Response.PSObject.Properties['Content']) {
+        $rawContent = $ErrorRecord.Exception.Response.Content
+    }
+    if (-not $rawContent) { return "Unknown" }
+
+    try {
+        $details = $rawContent | ConvertFrom-Json -ErrorAction Stop
+        if ($details -and $details.error -and $details.error.code) {
+            return [string]$details.error.code
+        }
+    } catch {
+        Write-Debug "Get-ResourceGraphErrorCode: failed to parse error body as JSON; returning 'Unknown'."
+    }
+    return "Unknown"
+}
+
+function Test-IsRetriableResourceGraphError {
+    param(
+        [Parameter(Mandatory)] $ErrorRecord,
+        [string] $ErrorCode = "Unknown"
+    )
+
+    if ($ErrorCode -in @("GatewayTimeout", "InternalServerError", "ServiceUnavailable", "RateLimiting", "TooManyRequests")) {
+        return $true
+    }
+
+    $errorText = $ErrorRecord | Out-String
+    if ($errorText -match "RateLimiting|TooManyRequests|throttled") { return $true }
+
+    $exception = $ErrorRecord.Exception
+    while ($exception) {
+        if ($exception -is [System.TimeoutException] -or
+            $exception -is [System.Threading.Tasks.TaskCanceledException] -or
+            $exception -is [System.OperationCanceledException] -or
+            $exception -is [System.Net.Http.HttpRequestException] -or
+            $exception -is [System.IO.IOException]) {
+            return $true
+        }
+        $exception = $exception.InnerException
+    }
+
+    return ($errorText -match "task was canceled|timed out|connection reset by peer|ssl connection could not be established|error while copying content to a stream")
+}
+
+function Invoke-SearchAzGraphWithRetry {
+    param(
+        [Parameter(Mandatory)] [string] $SubscriptionId,
+        [Parameter(Mandatory)] [string] $Query,
+        [Parameter(Mandatory)] [int]    $First,
+        [int]    $Skip = 0,
+        [string] $OperationName = "Resource Graph query",
+        [int]    $MaxRetries = 3,
+        [int]    $RetryDelaySeconds = 2,
+        [int]    $RateLimitMaxRetries = 10,
+        [int]    $RateLimitRetryDelaySeconds = 5
+    )
+
+    $retryCount = 0
+    while ($true) {
+        try {
+            if ($Skip -gt 0) {
+                $response = Search-AzGraph -Query $Query -Subscription $SubscriptionId -First $First -Skip $Skip -ErrorAction Stop
+            } else {
+                $response = Search-AzGraph -Query $Query -Subscription $SubscriptionId -First $First -ErrorAction Stop
+            }
+            # Search-AzGraph (Az.ResourceGraph >= 0.10.0) returns a PSResourceGraphResponse<PSObject>
+            # wrapper with rows under .Data; older versions returned a flat PSObject[].
+            # Normalize so callers always see an array of rows.
+            $result = if ($null -eq $response) {
+                @()
+            } elseif ($response.PSObject.Properties.Name -contains 'Data') {
+                @($response.Data)
+            } else {
+                @($response)
+            }
+            return [ordered]@{
+                Succeeded    = $true
+                Result       = $result
+                ErrorMessage = $null
+                ErrorCode    = $null
+            }
+        } catch {
+            $errorRecord  = $_
+            $errorMessage = $errorRecord | Format-List -Force | Out-String
+            $errorCode    = Get-ResourceGraphErrorCode -ErrorRecord $errorRecord
+            $isRetriable  = Test-IsRetriableResourceGraphError -ErrorRecord $errorRecord -ErrorCode $errorCode
+            $isRateLimited = ($errorCode -in @("RateLimiting", "TooManyRequests")) -or
+                             (($errorRecord | Out-String) -match "RateLimiting|TooManyRequests|throttled")
+            $retryLimit   = if ($isRateLimited) { $RateLimitMaxRetries } else { $MaxRetries }
+
+            if (-not $isRetriable -or $retryCount -ge $retryLimit) {
+                return [ordered]@{
+                    Succeeded    = $false
+                    Result       = @()
+                    ErrorMessage = $errorMessage
+                    ErrorCode    = $errorCode
+                }
+            }
+
+            $retryCount++
+            $backoffDelay = if ($isRateLimited) {
+                $RateLimitRetryDelaySeconds * $retryCount
+            } else {
+                $multiplier = 1
+                for ($exponent = 0; $exponent -lt $retryCount; $exponent++) { $multiplier *= 2 }
+                $multiplier * $RetryDelaySeconds
+            }
+            $reason = if ([string]::IsNullOrWhiteSpace($errorCode)) { "Unknown" } else { $errorCode }
+            # Skip the first rate-limit warning - the first retry almost always
+            # succeeds and the noise is more confusing than helpful. Surface it
+            # only from attempt 2 onwards (or immediately for non-rate-limit errors).
+            if (-not ($isRateLimited -and $retryCount -eq 1)) {
+                Write-Host "Warning: $OperationName for subscription $SubscriptionId hit $reason. Retrying in $backoffDelay seconds... (Attempt $retryCount of $retryLimit)" -ForegroundColor Yellow
+            }
+            Start-Sleep -Seconds $backoffDelay
+        }
+    }
+}
+
+function Merge-CsvFile {
+    param(
+        [string[]] $SourceFiles,
+        [string]   $DestinationFile
+    )
+
+    $existing = @($SourceFiles | Where-Object { $_ -and (Test-Path $_) })
+    if ($existing.Count -eq 0) { return $false }
+
+    $utf8   = [System.Text.UTF8Encoding]::new($false)
+    $writer = [System.IO.StreamWriter]::new($DestinationFile, $false, $utf8)
+    try {
+        $first = $true
+        foreach ($file in $existing) {
+            $reader = [System.IO.StreamReader]::new($file)
+            try {
+                if (-not $first -and -not $reader.EndOfStream) {
+                    [void]$reader.ReadLine()  # skip header on subsequent fragments
+                }
+                while (-not $reader.EndOfStream) {
+                    $writer.WriteLine($reader.ReadLine())
+                }
+                $first = $false
+            } finally { $reader.Dispose() }
+        }
+    } finally { $writer.Dispose() }
+    return $true
+}
+
+function Merge-TextFile {
+    param(
+        [string[]] $SourceFiles,
+        [string]   $DestinationFile
+    )
+
+    $existing = @($SourceFiles | Where-Object { $_ -and (Test-Path $_) })
+    if ($existing.Count -eq 0) { return $false }
+
+    $utf8   = [System.Text.UTF8Encoding]::new($false)
+    $writer = [System.IO.StreamWriter]::new($DestinationFile, $false, $utf8)
+    try {
+        foreach ($file in $existing) {
+            $reader = [System.IO.StreamReader]::new($file)
+            try {
+                while (-not $reader.EndOfStream) {
+                    $writer.WriteLine($reader.ReadLine())
+                }
+            } finally { $reader.Dispose() }
+        }
+    } finally { $writer.Dispose() }
+    return $true
+}
+
+function Get-FormattedFileSize {
+    param([long] $Bytes)
+
+    if ($Bytes -lt 1KB) { return ("{0:N0} Bytes" -f $Bytes) }
+    if ($Bytes -lt 1MB) { return ("{0:N2} KB"    -f ($Bytes / 1KB)) }
+    if ($Bytes -lt 1GB) { return ("{0:N2} MB"    -f ($Bytes / 1MB)) }
+    return ("{0:N2} GB" -f ($Bytes / 1GB))
+}
+
+function Get-M365ProductName {
+    param([string] $SkuPartNumber)
+    if (-not $SkuPartNumber) { return '' }
+    if ($script:M365SkuFriendlyNames.ContainsKey($SkuPartNumber)) {
+        return $script:M365SkuFriendlyNames[$SkuPartNumber]
+    }
+    return $SkuPartNumber
+}
+
+function Export-EsaDefenderPlans {
+    <#
+        Exports the enabled/disabled Microsoft Defender for Cloud plans for every
+        supplied subscription via Azure Resource Graph (no per-plan portal clicks).
+        One batched query per <=1000-subscription chunk, paged. Returns the row
+        objects written (or $null on hard failure). Output columns:
+            PlanName, SubPlan, PricingTier, Enabled, Scope
+    #>
+    param(
+        [Parameter(Mandatory)] [string[]] $SubscriptionIds,
+        [Parameter(Mandatory)] [string]   $OutputFile
+    )
+
+    $query = @'
+securityresources
+| where type == "microsoft.security/pricings"
+| project subscriptionId,
+          planName = tostring(name),
+          subPlan = tostring(properties.subPlan),
+          pricingTier = tostring(properties.pricingTier)
+'@
+
+    $rows = @()
+    # ARG accepts up to 1000 subscriptions per call; chunk defensively.
+    $chunkSize = 1000
+    for ($ci = 0; $ci -lt $SubscriptionIds.Count; $ci += $chunkSize) {
+        $lastIndex = $ci + $chunkSize - 1
+        if ($lastIndex -ge $SubscriptionIds.Count) { $lastIndex = $SubscriptionIds.Count - 1 }
+        $chunk = $SubscriptionIds[$ci..$lastIndex]
+        $skip = 0
+        while ($true) {
+            $attempt = 0
+            $maxAttempts = 4
+            $resp = $null
+            $lastError = $null
+            while ($attempt -lt $maxAttempts) {
+                try {
+                    if ($skip -gt 0) {
+                        $resp = Search-AzGraph -Query $query -Subscription $chunk -First 1000 -Skip $skip -ErrorAction Stop
+                    } else {
+                        $resp = Search-AzGraph -Query $query -Subscription $chunk -First 1000 -ErrorAction Stop
+                    }
+                    $lastError = $null
+                    break
+                } catch {
+                    $lastError = $_
+                    $attempt++
+                    if ($attempt -lt $maxAttempts) {
+                        $delay = 1
+                        for ($exponent = 0; $exponent -lt $attempt; $exponent++) { $delay *= 2 }
+                        Write-Host ("Warning: Defender plans query failed (attempt {0}/{1}); retrying in {2}s..." -f $attempt, $maxAttempts, $delay) -ForegroundColor Yellow
+                        Start-Sleep -Seconds $delay
+                    }
+                }
+            }
+            if ($lastError) {
+                Write-Host ("Warning: Defender plans query failed after {0} attempts: {1}" -f $maxAttempts, ($lastError.Exception.Message)) -ForegroundColor Yellow
+                return $null
+            }
+
+            $data = if ($null -eq $resp) { @() }
+                    elseif ($resp.PSObject.Properties.Name -contains 'Data') { @($resp.Data) }
+                    else { @($resp) }
+            if ($data.Count -eq 0) { break }
+
+            foreach ($d in $data) {
+                $tier = "$($d.pricingTier)".Trim()
+                $enabled = if ($tier -match '(?i)standard') { 'Yes' }
+                           elseif ($tier -match '(?i)free') { 'No' }
+                           else { 'Unknown' }
+                $rows += ,[ordered]@{
+                    PlanName    = "$($d.planName)".Trim()
+                    SubPlan     = "$($d.subPlan)".Trim()
+                    PricingTier = $tier
+                    Enabled     = $enabled
+                    Scope       = "$($d.subscriptionId)".Trim()
+                }
+            }
+
+            if ($data.Count -lt 1000) { break }
+            $skip += 1000
+        }
+    }
+
+    $sorted = @($rows | Sort-Object { $_.Scope }, { $_.PlanName })
+    $sorted | Export-Csv -Path $OutputFile -Encoding UTF8
+    return $sorted
+}
+
+function Export-EsaLicenseInventory {
+    <#
+        Exports the Microsoft 365 / security SKUs owned by the in-scope tenant via
+        Microsoft Graph (/v1.0/subscribedSkus), reusing the current Azure session
+        to mint a Graph token (no extra module). Returns the row objects written
+        (or $null on hard failure). Output columns:
+            SkuPartNumber, ProductName, AssignedUnits, Owned
+    #>
+    param(
+        [Parameter(Mandatory)] [string] $GraphResource,
+        [Parameter(Mandatory)] [string] $TenantId,
+        [Parameter(Mandatory)] [string] $OutputFile
+    )
+
+    try {
+        $tok = Get-AzAccessToken -ResourceUrl $GraphResource -TenantId $TenantId -ErrorAction Stop
+    } catch {
+        Write-Host ("Warning: could not acquire a Microsoft Graph token for the license inventory: {0}" -f $_.Exception.Message) -ForegroundColor Yellow
+        Write-Host "  The M365 license inventory needs directory read access (e.g. Global Reader or Directory.Read.All)." -ForegroundColor Yellow
+        return $null
+    }
+
+    # Az.Accounts 5.x returns the token as a SecureString by default; earlier
+    # versions return a plain string. Normalize to a plain bearer string.
+    $access = if ($tok.Token -is [System.Security.SecureString]) {
+        if ($languageMode -eq 'ConstrainedLanguage') { ConvertFrom-SecureString -SecureString $tok.Token -AsPlainText }
+        else { [System.Net.NetworkCredential]::new('', $tok.Token).Password }
+    } else {
+        [string]$tok.Token
+    }
+    if (-not $access) {
+        Write-Host "Warning: Microsoft Graph token was empty; skipping license inventory." -ForegroundColor Yellow
+        return $null
+    }
+
+    $headers = @{ Authorization = "Bearer $access" }
+    $uri = "$GraphResource/v1.0/subscribedSkus?`$select=skuId,skuPartNumber,consumedUnits,prepaidUnits,capabilityStatus,appliesTo"
+    $rows = @()
+
+    while ($uri) {
+        try {
+            $resp = Invoke-RestMethod -Uri $uri -Headers $headers -Method Get -ErrorAction Stop
+        } catch {
+            $status = $null
+            try { $status = $_.Exception.Response.StatusCode.value__ } catch {}
+            if ($status -eq 403) {
+                Write-Host "Warning: Microsoft Graph returned 403 Forbidden for subscribedSkus." -ForegroundColor Yellow
+                Write-Host "  The signed-in user needs directory read access (e.g. Global Reader or Directory.Read.All) to export the license inventory." -ForegroundColor Yellow
+            } else {
+                Write-Host ("Warning: subscribedSkus query failed: {0}" -f $_.Exception.Message) -ForegroundColor Yellow
+            }
+            return $null
+        }
+
+        foreach ($s in @($resp.value)) {
+            $prepaid = 0
+            if ($s.prepaidUnits -and $null -ne $s.prepaidUnits.enabled) { $prepaid = [int]$s.prepaidUnits.enabled }
+            $owned = if ($prepaid -gt 0) { 'Yes' } else { 'No' }
+            $rows += ,[ordered]@{
+                SkuPartNumber = "$($s.skuPartNumber)".Trim()
+                ProductName   = Get-M365ProductName "$($s.skuPartNumber)".Trim()
+                AssignedUnits = $prepaid
+                Owned         = $owned
+            }
+        }
+
+        $uri = if ($resp.PSObject.Properties.Name -contains '@odata.nextLink') { $resp.'@odata.nextLink' } else { $null }
+    }
+
+    $sorted = @($rows | Sort-Object { $_.SkuPartNumber })
+    $sorted | Export-Csv -Path $OutputFile -Encoding UTF8
+    return $sorted
+}
+
+function Get-EsaExportProperty {
+    param($Object, [string] $Path)
+    if ($null -ne $Object) {
+        if ($Object -is [System.Collections.IDictionary]) {
+            if ($Object.Contains($Path)) { return ,$Object[$Path] }
+        } else {
+            $literal = $Object.PSObject.Properties[$Path]
+            if ($null -ne $literal) { return ,$literal.Value }
+        }
+    }
+    $value = $Object
+    foreach ($part in $Path.Split('.')) {
+        if ($null -eq $value) { return $null }
+        if ($value -is [System.Collections.IDictionary]) {
+            if (-not $value.Contains($part)) { return $null }
+            $value = $value[$part]
+        } else {
+            $property = $value.PSObject.Properties[$part]
+            if ($null -eq $property) { return $null }
+            $value = $property.Value
+        }
+    }
+    return ,$value
+}
+
+function Invoke-EsaMdcExportStage {
 param(
     [string]$ParameterFile,
     [string] [ValidateSet("AzureCloud", "AzureUSGovernment")]
@@ -6,7 +551,6 @@ param(
     [switch]$All,
     [Parameter(DontShow)][hashtable]$AllRunState
 )
-
 # Display usage instructions if no parameter file is provided
 if (-not $ParameterFile -and -not $All) {
     Write-Host "Usage: ESA_MDC_DataExport.ps1 <ParameterFile>" -ForegroundColor Cyan
@@ -33,7 +577,7 @@ if (-not $ParameterFile -and -not $All) {
     Write-Host "Use -All to run MDC_Params.json, MCSB_Params.json, and MDC_RiskBased_Params.json together."
     Write-Host "Each existing configuration keeps its own settings; no shared configuration is required."
     Write-Host "Individual parameter-file commands and optional Entitlements remain available."
-    Write-Host "RiskBased writes both a recommendations CSV and an attack paths CSV."
+    Write-Host "RiskBased writes recommendations, attack paths, and an optional CSPM subscription-plan sidecar."
     Write-Host ""
     Write-Host "Note: Required PowerShell modules:" -ForegroundColor Yellow
     Write-Host "  - Az.Accounts"
@@ -57,20 +601,11 @@ if ($languageMode -eq 'ConstrainedLanguage' -and $PSVersionTable.PSVersion.Major
     throw 'ConstrainedLanguage export requires PowerShell 7 or later.'
 }
 
-function Get-ExportFileName {
-    param([string]$Path)
-    return ($Path -split '[\\/]')[-1]
-}
 
-function Get-ExportBaseName {
-    param([string]$Path)
-    return ((Get-ExportFileName $Path) -replace '\.[^.]*$', '')
-}
 
-function Test-ExportPathRooted {
-    param([string]$Path)
-    return $Path -match '^(?:[A-Za-z]:|[\\/])'
-}
+
+
+
 
 # Check if the script is running as Administrator (Windows) or root (Linux/macOS).
 # On non-Windows PowerShell Core the Windows-only IsInRole check silently returns
@@ -111,65 +646,23 @@ if ($env:AZUREPS_HOST_ENVIRONMENT -match 'cloud-shell' -or $env:ACC_CLOUD -eq 't
 
 $StartTime = Get-Date
 
-# Required PowerShell modules
-$requiredModules = @("Az.Accounts", "Az.ResourceGraph")
-$missingModules = @()
-
-# Check for missing modules
-foreach ($module in $requiredModules) {
-    if (-not (Get-Module -ListAvailable -Name $module)) {
-        $missingModules += $module
-    }
-}
-
-# Display message if modules are missing
-if ($missingModules.Count -gt 0) {
-    Write-Host "The following required PowerShell modules are missing:" -ForegroundColor Yellow
-    Write-Host "  $($missingModules -join ', ')" -ForegroundColor Yellow
-    Write-Host ""
-    $response = Read-Host "Install missing module(s) now from PSGallery (CurrentUser scope)? [Y/n]"
-    if ([string]::IsNullOrWhiteSpace($response) -or $response -match '^(y|yes)$') {
-        try {
-            Write-Host "Installing: $($missingModules -join ', ') (CurrentUser scope)..." -ForegroundColor Cyan
-            Install-Module -Name $missingModules -Scope CurrentUser -Force -AllowClobber -ErrorAction Stop
-            # Verify
-            $stillMissing = @()
-            foreach ($module in $missingModules) {
-                if (-not (Get-Module -ListAvailable -Name $module)) {
-                    $stillMissing += $module
-                }
-            }
-            if ($stillMissing.Count -gt 0) {
-                Write-Host "Error: installation reported success but the following module(s) are still not available: $($stillMissing -join ', ')" -ForegroundColor Red
-                exit 1
-            }
-            Write-Host "Module(s) installed successfully." -ForegroundColor Green
-        } catch {
-            Write-Host "Error: failed to install module(s): $($_.Exception.Message)" -ForegroundColor Red
-            Write-Host "  Try manually: Install-Module $($missingModules -join ', ') -Scope CurrentUser -Force -AllowClobber" -ForegroundColor Green
-            exit 1
-        }
-    } else {
-        Write-Host "Cannot continue without required modules. Install manually with:" -ForegroundColor Cyan
-        Write-Host "  Install-Module $($missingModules -join ', ') -Scope CurrentUser -Force" -ForegroundColor Green
-        exit 1
-    }
-}
+foreach ($module in @('Az.Accounts','Az.ResourceGraph')) { $null=Import-EsaExportModule $module }
 
 if ($All) {
     $configurationPaths = @('MDC_Params.json', 'MCSB_Params.json', 'MDC_RiskBased_Params.json') | ForEach-Object { Join-Path $PSScriptRoot $_ }
     $outputNames = @{}
     foreach ($configurationPath in $configurationPaths) {
         $configuration = Get-Content -LiteralPath $configurationPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-        if (-not $configuration.QueryFile -or -not $configuration.CSVFileName) { throw "Missing query or output filename in $configurationPath" }
+        if (-not $configuration.QueryFile) { throw "Missing query filename in $configurationPath" }
         $expectedMode = if ((Get-ExportFileName $configurationPath) -eq 'MDC_RiskBased_Params.json') { 'RiskBased' } else { 'Findings' }
         $configuredMode = if ($configuration.Mode) { [string]$configuration.Mode } else { 'Findings' }
         if ($configuredMode -ine $expectedMode) { throw "Expected $expectedMode mode in $configurationPath" }
         $queryFiles = @($configuration.QueryFile)
-        $csvNames = @($configuration.CSVFileName)
+        $fixedNames = Get-EsaExportOutputNames $configuration
+        $csvNames = @($fixedNames.Primary)
         if ($configuredMode -ieq 'RiskBased') {
             $queryFiles += $(if ($configuration.AttackPathsQueryFile) { $configuration.AttackPathsQueryFile } else { 'MDC_AttackPaths.kql' })
-            $csvNames += $(if ($configuration.AttackPathsCSVFileName) { $configuration.AttackPathsCSVFileName } else { 'Export_MDC_AttackPaths.csv' })
+            $csvNames += $fixedNames.AttackPaths
         }
         foreach ($queryFile in $queryFiles) {
             $queryPath = if (Test-ExportPathRooted $queryFile) { $queryFile } else { Join-Path (Split-Path $configurationPath -Parent) $queryFile }
@@ -205,6 +698,11 @@ if (-Not (Test-Path $ParameterFile)) {
 
 # Read parameters from JSON file
 $parameters = Get-Content -Path $ParameterFile | ConvertFrom-Json
+$fixedOutputNames = Get-EsaExportOutputNames $parameters
+$retiredOutputSettings = @('CSVFileName','AttackPathsCSVFileName','DefenderPlansCSVFileName','LicenseInventoryCSVFileName' | Where-Object { $_ -in $parameters.PSObject.Properties.Name })
+if ($retiredOutputSettings.Count) {
+    Write-Warning ("Output filenames are fixed by the exporter. Ignoring obsolete setting(s) in '{0}': {1}" -f $ParameterFile, ($retiredOutputSettings -join ', '))
+}
 
 # ----------------------------------------------------------------------------
 # Export mode. The default is the findings pipeline (MDC / MCSB recommendations).
@@ -229,15 +727,10 @@ if ($IsRiskBased) {
     )
 }
 
-# Extract and validate required parameters (findings pipeline only; the
-# entitlements path uses its own output-file settings, validated later).
+# Validate query configuration for the findings pipeline.
 if (-not $IsEntitlements) {
     if (-Not $parameters.QueryFile) {
         Write-Host "Error: No QueryFile specified in '$ParameterFile'" -ForegroundColor Red
-        exit 1
-    }
-    if (-Not $parameters.CSVFileName) {
-        Write-Host "Error: CSVFileName is missing in the parameter file." -ForegroundColor Red
         exit 1
     }
 }
@@ -282,31 +775,8 @@ if ($Parallel -and -not $IsEntitlements) {
     #   * 'Microsoft.PowerShell.ThreadJob' (built-in starting with PowerShell 7)
     # Get-Command works for both, since the cmdlet name is the same.
     if (-not (Get-Command -Name Start-ThreadJob -ErrorAction SilentlyContinue)) {
-        Write-Host ""
-        Write-Host "Parallel mode requires the 'Start-ThreadJob' cmdlet, which is not currently available." -ForegroundColor Yellow
-        Write-Host "It is provided by the 'ThreadJob' module from the PowerShell Gallery." -ForegroundColor Yellow
-        $response = Read-Host "Install 'ThreadJob' module now from PSGallery (CurrentUser scope)? [Y/n]"
-        if ([string]::IsNullOrWhiteSpace($response) -or $response -match '^[Yy]') {
-            try {
-                Write-Host "Installing 'ThreadJob' module (CurrentUser scope, -AllowClobber)..." -ForegroundColor Cyan
-                # -AllowClobber handles the case where Start-ThreadJob is already provided
-                # by another (built-in) module on this machine.
-                Install-Module -Name ThreadJob -Scope CurrentUser -Force -AllowClobber -ErrorAction Stop
-                if (-not (Get-Command -Name Start-ThreadJob -ErrorAction SilentlyContinue)) {
-                    Write-Host "Error: installation reported success but 'Start-ThreadJob' is still not available." -ForegroundColor Red
-                    Write-Host "  Open a new PowerShell session and re-run the script." -ForegroundColor Green
-                    exit 1
-                }
-                Write-Host "'ThreadJob' module installed successfully." -ForegroundColor Green
-            } catch {
-                Write-Host "Error: failed to install 'ThreadJob' module: $($_.Exception.Message)" -ForegroundColor Red
-                Write-Host "  Try manually: Install-Module ThreadJob -Scope CurrentUser -AllowClobber" -ForegroundColor Green
-                exit 1
-            }
-        } else {
-            Write-Host "Aborted by user. Set 'Parallel': false in the JSON to use the serial path." -ForegroundColor Yellow
-            exit 1
-        }
+        $null=Import-EsaExportModule ThreadJob
+        if(-not(Get-Command -Name Start-ThreadJob -ErrorAction SilentlyContinue)){throw 'The installed ThreadJob component did not provide Start-ThreadJob.'}
     }
 }
 
@@ -327,10 +797,7 @@ if ($IsRiskBased) {
         $attackPathQueryFile = Join-Path (Split-Path (Get-Item -LiteralPath $ParameterFile).FullName -Parent) $attackPathQueryFile
     }
     $attackPathQuery = Get-Content -LiteralPath $attackPathQueryFile -Raw -Encoding UTF8 -ErrorAction Stop
-    $attackPathCSVFileName = if ($parameters.AttackPathsCSVFileName) { [string]$parameters.AttackPathsCSVFileName } else { 'Export_MDC_AttackPaths.csv' }
-    if ((Get-ExportBaseName $attackPathCSVFileName) -ieq (Get-ExportBaseName $parameters.CSVFileName)) {
-        throw 'Recommendation and attack-path output filenames must have different base names.'
-    }
+    $attackPathCSVFileName = $fixedOutputNames.AttackPaths
 }
 
 # Suppress warnings and errors during authentication
@@ -531,22 +998,23 @@ if ($IsRiskBased) {
     if ($attackPathQuery) { $attackPathQuery = $attackPathQuery.Replace('__ESA_PORTAL_BASE_URL__', $portalBaseUrl) }
     Write-Host "Risk-based export: querying requested subscriptions" -ForegroundColor Cyan
 }
+
+
 $subsDefenderCspm       = @()
-$subsNoDefenderCspm     = @()  # Defender CSPM plan not enabled (or not visible); still queried, risk level is 'Not evaluated'
+$subsNoDefenderCspm     = @()
+$subsUnknownCspm        = @()
+$cspmPlanRows           = @()
 $riskPreflightSucceeded = $false
 if ($IsRiskBased -and $totalInputSubscriptions -gt 0) {
     Write-Host ("Pre-flight: checking Defender CSPM on {0} subscription(s)..." -f $totalInputSubscriptions) -ForegroundColor Cyan
-    try {
-        $rc = Search-AzGraph -Subscription $AllInputSubscriptionIds -Query "securityresources | where type == 'microsoft.security/pricings' and name =~ 'CloudPosture' and tostring(properties.pricingTier) =~ 'Standard' | distinct subscriptionId" -First 1000 -ErrorAction Stop
-        $cspmIds = if ($rc.PSObject.Properties.Name -contains 'Data') { @(@($rc.Data).subscriptionId) } else { @(@($rc).subscriptionId) }
-        $subsDefenderCspm   = @($AllInputSubscriptionIds | Where-Object { $_ -in $cspmIds })
-        $subsNoDefenderCspm = @($AllInputSubscriptionIds | Where-Object { $_ -notin $cspmIds })
-        $riskPreflightSucceeded = $true
-        Write-Host ("  Defender CSPM enabled:                     {0}" -f $subsDefenderCspm.Count) -ForegroundColor Green
-        if ($subsNoDefenderCspm.Count -gt 0) { Write-Host ("  Defender CSPM not enabled, still queried:  {0} (risk level 'Not evaluated', no attack paths)" -f $subsNoDefenderCspm.Count) -ForegroundColor Yellow }
-    } catch {
-        Write-Host ("Pre-flight failed; Defender CSPM status unknown, all {0} subscription(s) are queried. Reason: {1}" -f $totalInputSubscriptions, $_.Exception.Message) -ForegroundColor Yellow
-    }
+    $cspmPlanRows = @(Get-EsaCspmSubscriptionPlans -SubscriptionIds $AllInputSubscriptionIds)
+    $subsDefenderCspm = @($cspmPlanRows | Where-Object cspmPlanState -eq 'Enabled' | ForEach-Object subscriptionId)
+    $subsNoDefenderCspm = @($cspmPlanRows | Where-Object cspmPlanState -eq 'Disabled' | ForEach-Object subscriptionId)
+    $subsUnknownCspm = @($cspmPlanRows | Where-Object cspmPlanState -eq 'Unknown' | ForEach-Object subscriptionId)
+    $riskPreflightSucceeded = @($cspmPlanRows | Where-Object planEvidence -eq 'QueryFailed').Count -eq 0
+    Write-Host ("  Defender CSPM confirmed enabled:           {0}" -f $subsDefenderCspm.Count) -ForegroundColor Green
+    if ($subsNoDefenderCspm.Count -gt 0) { Write-Host ("  Defender CSPM confirmed Free, still queried: {0}" -f $subsNoDefenderCspm.Count) -ForegroundColor Yellow }
+    if ($subsUnknownCspm.Count -gt 0) { Write-Host ("  Defender CSPM status unknown, still queried: {0}" -f $subsUnknownCspm.Count) -ForegroundColor Yellow }
     Write-Host ""
 }
 $subsMcsbNotEnabled       = @()  # securityresources visible but no ascScore (MCSB compliance standard not assigned)
@@ -602,8 +1070,8 @@ if ($totalInputSubscriptions -gt 0 -and -not $IsEntitlements -and -not $IsRiskBa
 # Define file names
 if ($AllRunState -and -not $AllRunState.Timestamp) { $AllRunState.Timestamp = Get-Date -Format "yyyyMMdd_HHmmss" }
 $Timestamp = if ($AllRunState) { $AllRunState.Timestamp } else { Get-Date -Format "yyyyMMdd_HHmmss" }
-$BaseFileName = Get-ExportBaseName $parameters.CSVFileName
-$FileExtension = (Get-ExportFileName $parameters.CSVFileName).Substring($BaseFileName.Length)
+$BaseFileName = Get-ExportBaseName $fixedOutputNames.Primary
+$FileExtension = '.csv'
 $TempOutputFile = "$BaseFileName`_$Timestamp.incomplete"        # Temporary file used while the script is running
 $FinalOutputFile = "$BaseFileName`_$Timestamp$FileExtension"    # Final output file for Power BI import
 $FailedSubscriptionsFile = "$BaseFileName`_$Timestamp.failed"   # Log file containing failed subscriptions and errors
@@ -615,6 +1083,11 @@ if ($IsRiskBased -or $AllRunState) {
     $FinalOutputFile = Join-Path $outputDirectory $FinalOutputFile
     $FailedSubscriptionsFile = Join-Path $outputDirectory $FailedSubscriptionsFile
     $ReportFile = Join-Path $outputDirectory $ReportFile
+}
+if ($IsRiskBased -and $cspmPlanRows.Count -gt 0) {
+    $cspmPlanFile = Join-Path $outputDirectory ((Get-ExportBaseName $fixedOutputNames.CspmPlans) + "_$Timestamp.csv")
+    $cspmPlanRows | Export-Csv -LiteralPath $cspmPlanFile -Encoding utf8 -ErrorAction Stop
+    Write-Host "CSPM subscription-plan sidecar saved: $cspmPlanFile" -ForegroundColor Green
 }
 
 $PageSize = 1000 # Maximum allowed value is 1000. Do not change!
@@ -648,191 +1121,17 @@ if ($incompleteFiles) {
 # runspaces. Keep the two implementations in sync.)
 # ============================================================================
 
-function Get-ResourceGraphErrorCode {
-    param([Parameter(Mandatory)] $ErrorRecord)
 
-    $rawContent = $null
-    if ($ErrorRecord.Exception -and $ErrorRecord.Exception.PSObject.Properties['Response'] `
-        -and $ErrorRecord.Exception.Response -and $ErrorRecord.Exception.Response.PSObject.Properties['Content']) {
-        $rawContent = $ErrorRecord.Exception.Response.Content
-    }
-    if (-not $rawContent) { return "Unknown" }
 
-    try {
-        $details = $rawContent | ConvertFrom-Json -ErrorAction Stop
-        if ($details -and $details.error -and $details.error.code) {
-            return [string]$details.error.code
-        }
-    } catch {
-        Write-Debug "Get-ResourceGraphErrorCode: failed to parse error body as JSON; returning 'Unknown'."
-    }
-    return "Unknown"
-}
 
-function Test-IsRetriableResourceGraphError {
-    param(
-        [Parameter(Mandatory)] $ErrorRecord,
-        [string] $ErrorCode = "Unknown"
-    )
 
-    if ($ErrorCode -in @("GatewayTimeout", "InternalServerError", "ServiceUnavailable", "RateLimiting", "TooManyRequests")) {
-        return $true
-    }
 
-    $errorText = $ErrorRecord | Out-String
-    if ($errorText -match "RateLimiting|TooManyRequests|throttled") { return $true }
 
-    $exception = $ErrorRecord.Exception
-    while ($exception) {
-        if ($exception -is [System.TimeoutException] -or
-            $exception -is [System.Threading.Tasks.TaskCanceledException] -or
-            $exception -is [System.OperationCanceledException] -or
-            $exception -is [System.Net.Http.HttpRequestException] -or
-            $exception -is [System.IO.IOException]) {
-            return $true
-        }
-        $exception = $exception.InnerException
-    }
 
-    return ($errorText -match "task was canceled|timed out|connection reset by peer|ssl connection could not be established|error while copying content to a stream")
-}
 
-function Invoke-SearchAzGraphWithRetry {
-    param(
-        [Parameter(Mandatory)] [string] $SubscriptionId,
-        [Parameter(Mandatory)] [string] $Query,
-        [Parameter(Mandatory)] [int]    $First,
-        [int]    $Skip = 0,
-        [string] $OperationName = "Resource Graph query",
-        [int]    $MaxRetries = 3,
-        [int]    $RetryDelaySeconds = 2,
-        [int]    $RateLimitMaxRetries = 10,
-        [int]    $RateLimitRetryDelaySeconds = 5
-    )
 
-    $retryCount = 0
-    while ($true) {
-        try {
-            if ($Skip -gt 0) {
-                $response = Search-AzGraph -Query $Query -Subscription $SubscriptionId -First $First -Skip $Skip -ErrorAction Stop
-            } else {
-                $response = Search-AzGraph -Query $Query -Subscription $SubscriptionId -First $First -ErrorAction Stop
-            }
-            # Search-AzGraph (Az.ResourceGraph >= 0.10.0) returns a PSResourceGraphResponse<PSObject>
-            # wrapper with rows under .Data; older versions returned a flat PSObject[].
-            # Normalize so callers always see an array of rows.
-            $result = if ($null -eq $response) {
-                @()
-            } elseif ($response.PSObject.Properties.Name -contains 'Data') {
-                @($response.Data)
-            } else {
-                @($response)
-            }
-            return [ordered]@{
-                Succeeded    = $true
-                Result       = $result
-                ErrorMessage = $null
-                ErrorCode    = $null
-            }
-        } catch {
-            $errorRecord  = $_
-            $errorMessage = $errorRecord | Format-List -Force | Out-String
-            $errorCode    = Get-ResourceGraphErrorCode -ErrorRecord $errorRecord
-            $isRetriable  = Test-IsRetriableResourceGraphError -ErrorRecord $errorRecord -ErrorCode $errorCode
-            $isRateLimited = ($errorCode -in @("RateLimiting", "TooManyRequests")) -or
-                             (($errorRecord | Out-String) -match "RateLimiting|TooManyRequests|throttled")
-            $retryLimit   = if ($isRateLimited) { $RateLimitMaxRetries } else { $MaxRetries }
 
-            if (-not $isRetriable -or $retryCount -ge $retryLimit) {
-                return [ordered]@{
-                    Succeeded    = $false
-                    Result       = @()
-                    ErrorMessage = $errorMessage
-                    ErrorCode    = $errorCode
-                }
-            }
 
-            $retryCount++
-            $backoffDelay = if ($isRateLimited) {
-                $RateLimitRetryDelaySeconds * $retryCount
-            } else {
-                $multiplier = 1
-                for ($exponent = 0; $exponent -lt $retryCount; $exponent++) { $multiplier *= 2 }
-                $multiplier * $RetryDelaySeconds
-            }
-            $reason = if ([string]::IsNullOrWhiteSpace($errorCode)) { "Unknown" } else { $errorCode }
-            # Skip the first rate-limit warning - the first retry almost always
-            # succeeds and the noise is more confusing than helpful. Surface it
-            # only from attempt 2 onwards (or immediately for non-rate-limit errors).
-            if (-not ($isRateLimited -and $retryCount -eq 1)) {
-                Write-Host "Warning: $OperationName for subscription $SubscriptionId hit $reason. Retrying in $backoffDelay seconds... (Attempt $retryCount of $retryLimit)" -ForegroundColor Yellow
-            }
-            Start-Sleep -Seconds $backoffDelay
-        }
-    }
-}
-
-function Merge-CsvFile {
-    param(
-        [string[]] $SourceFiles,
-        [string]   $DestinationFile
-    )
-
-    $existing = @($SourceFiles | Where-Object { $_ -and (Test-Path $_) })
-    if ($existing.Count -eq 0) { return $false }
-
-    $utf8   = [System.Text.UTF8Encoding]::new($false)
-    $writer = [System.IO.StreamWriter]::new($DestinationFile, $false, $utf8)
-    try {
-        $first = $true
-        foreach ($file in $existing) {
-            $reader = [System.IO.StreamReader]::new($file)
-            try {
-                if (-not $first -and -not $reader.EndOfStream) {
-                    [void]$reader.ReadLine()  # skip header on subsequent fragments
-                }
-                while (-not $reader.EndOfStream) {
-                    $writer.WriteLine($reader.ReadLine())
-                }
-                $first = $false
-            } finally { $reader.Dispose() }
-        }
-    } finally { $writer.Dispose() }
-    return $true
-}
-
-function Merge-TextFile {
-    param(
-        [string[]] $SourceFiles,
-        [string]   $DestinationFile
-    )
-
-    $existing = @($SourceFiles | Where-Object { $_ -and (Test-Path $_) })
-    if ($existing.Count -eq 0) { return $false }
-
-    $utf8   = [System.Text.UTF8Encoding]::new($false)
-    $writer = [System.IO.StreamWriter]::new($DestinationFile, $false, $utf8)
-    try {
-        foreach ($file in $existing) {
-            $reader = [System.IO.StreamReader]::new($file)
-            try {
-                while (-not $reader.EndOfStream) {
-                    $writer.WriteLine($reader.ReadLine())
-                }
-            } finally { $reader.Dispose() }
-        }
-    } finally { $writer.Dispose() }
-    return $true
-}
-
-function Get-FormattedFileSize {
-    param([long] $Bytes)
-
-    if ($Bytes -lt 1KB) { return ("{0:N0} Bytes" -f $Bytes) }
-    if ($Bytes -lt 1MB) { return ("{0:N2} KB"    -f ($Bytes / 1KB)) }
-    if ($Bytes -lt 1GB) { return ("{0:N2} MB"    -f ($Bytes / 1MB)) }
-    return ("{0:N2} GB" -f ($Bytes / 1GB))
-}
 
 # ============================================================================
 # Entitlements export (Mode = "Entitlements")
@@ -886,177 +1185,11 @@ $script:M365SkuFriendlyNames = @{
     'EXCHANGEENTERPRISE'         = 'Exchange Online (Plan 2)'
 }
 
-function Get-M365ProductName {
-    param([string] $SkuPartNumber)
-    if (-not $SkuPartNumber) { return '' }
-    if ($script:M365SkuFriendlyNames.ContainsKey($SkuPartNumber)) {
-        return $script:M365SkuFriendlyNames[$SkuPartNumber]
-    }
-    return $SkuPartNumber
-}
 
-function Export-EsaDefenderPlans {
-    <#
-        Exports the enabled/disabled Microsoft Defender for Cloud plans for every
-        supplied subscription via Azure Resource Graph (no per-plan portal clicks).
-        One batched query per <=1000-subscription chunk, paged. Returns the row
-        objects written (or $null on hard failure). Output columns:
-            PlanName, SubPlan, PricingTier, Enabled, Scope
-    #>
-    param(
-        [Parameter(Mandatory)] [string[]] $SubscriptionIds,
-        [Parameter(Mandatory)] [string]   $OutputFile
-    )
 
-    $query = @'
-securityresources
-| where type == "microsoft.security/pricings"
-| project subscriptionId,
-          planName = tostring(name),
-          subPlan = tostring(properties.subPlan),
-          pricingTier = tostring(properties.pricingTier)
-'@
 
-    $rows = @()
-    # ARG accepts up to 1000 subscriptions per call; chunk defensively.
-    $chunkSize = 1000
-    for ($ci = 0; $ci -lt $SubscriptionIds.Count; $ci += $chunkSize) {
-        $lastIndex = $ci + $chunkSize - 1
-        if ($lastIndex -ge $SubscriptionIds.Count) { $lastIndex = $SubscriptionIds.Count - 1 }
-        $chunk = $SubscriptionIds[$ci..$lastIndex]
-        $skip = 0
-        while ($true) {
-            $attempt = 0
-            $maxAttempts = 4
-            $resp = $null
-            $lastError = $null
-            while ($attempt -lt $maxAttempts) {
-                try {
-                    if ($skip -gt 0) {
-                        $resp = Search-AzGraph -Query $query -Subscription $chunk -First 1000 -Skip $skip -ErrorAction Stop
-                    } else {
-                        $resp = Search-AzGraph -Query $query -Subscription $chunk -First 1000 -ErrorAction Stop
-                    }
-                    $lastError = $null
-                    break
-                } catch {
-                    $lastError = $_
-                    $attempt++
-                    if ($attempt -lt $maxAttempts) {
-                        $delay = 1
-                        for ($exponent = 0; $exponent -lt $attempt; $exponent++) { $delay *= 2 }
-                        Write-Host ("Warning: Defender plans query failed (attempt {0}/{1}); retrying in {2}s..." -f $attempt, $maxAttempts, $delay) -ForegroundColor Yellow
-                        Start-Sleep -Seconds $delay
-                    }
-                }
-            }
-            if ($lastError) {
-                Write-Host ("Warning: Defender plans query failed after {0} attempts: {1}" -f $maxAttempts, ($lastError.Exception.Message)) -ForegroundColor Yellow
-                return $null
-            }
 
-            $data = if ($null -eq $resp) { @() }
-                    elseif ($resp.PSObject.Properties.Name -contains 'Data') { @($resp.Data) }
-                    else { @($resp) }
-            if ($data.Count -eq 0) { break }
 
-            foreach ($d in $data) {
-                $tier = "$($d.pricingTier)".Trim()
-                $enabled = if ($tier -match '(?i)standard') { 'Yes' }
-                           elseif ($tier -match '(?i)free') { 'No' }
-                           else { 'Unknown' }
-                $rows += ,[ordered]@{
-                    PlanName    = "$($d.planName)".Trim()
-                    SubPlan     = "$($d.subPlan)".Trim()
-                    PricingTier = $tier
-                    Enabled     = $enabled
-                    Scope       = "$($d.subscriptionId)".Trim()
-                }
-            }
-
-            if ($data.Count -lt 1000) { break }
-            $skip += 1000
-        }
-    }
-
-    $sorted = @($rows | Sort-Object { $_.Scope }, { $_.PlanName })
-    $sorted | Export-Csv -Path $OutputFile -NoTypeInformation -Encoding UTF8
-    return $sorted
-}
-
-function Export-EsaLicenseInventory {
-    <#
-        Exports the Microsoft 365 / security SKUs owned by the in-scope tenant via
-        Microsoft Graph (/v1.0/subscribedSkus), reusing the current Azure session
-        to mint a Graph token (no extra module). Returns the row objects written
-        (or $null on hard failure). Output columns:
-            SkuPartNumber, ProductName, AssignedUnits, Owned
-    #>
-    param(
-        [Parameter(Mandatory)] [string] $GraphResource,
-        [Parameter(Mandatory)] [string] $TenantId,
-        [Parameter(Mandatory)] [string] $OutputFile
-    )
-
-    try {
-        $tok = Get-AzAccessToken -ResourceUrl $GraphResource -TenantId $TenantId -ErrorAction Stop
-    } catch {
-        Write-Host ("Warning: could not acquire a Microsoft Graph token for the license inventory: {0}" -f $_.Exception.Message) -ForegroundColor Yellow
-        Write-Host "  The M365 license inventory needs directory read access (e.g. Global Reader or Directory.Read.All)." -ForegroundColor Yellow
-        return $null
-    }
-
-    # Az.Accounts 5.x returns the token as a SecureString by default; earlier
-    # versions return a plain string. Normalize to a plain bearer string.
-    $access = if ($tok.Token -is [System.Security.SecureString]) {
-        if ($languageMode -eq 'ConstrainedLanguage') { ConvertFrom-SecureString -SecureString $tok.Token -AsPlainText }
-        else { [System.Net.NetworkCredential]::new('', $tok.Token).Password }
-    } else {
-        [string]$tok.Token
-    }
-    if (-not $access) {
-        Write-Host "Warning: Microsoft Graph token was empty; skipping license inventory." -ForegroundColor Yellow
-        return $null
-    }
-
-    $headers = @{ Authorization = "Bearer $access" }
-    $uri = "$GraphResource/v1.0/subscribedSkus?`$select=skuId,skuPartNumber,consumedUnits,prepaidUnits,capabilityStatus,appliesTo"
-    $rows = @()
-
-    while ($uri) {
-        try {
-            $resp = Invoke-RestMethod -Uri $uri -Headers $headers -Method Get -ErrorAction Stop
-        } catch {
-            $status = $null
-            try { $status = $_.Exception.Response.StatusCode.value__ } catch {}
-            if ($status -eq 403) {
-                Write-Host "Warning: Microsoft Graph returned 403 Forbidden for subscribedSkus." -ForegroundColor Yellow
-                Write-Host "  The signed-in user needs directory read access (e.g. Global Reader or Directory.Read.All) to export the license inventory." -ForegroundColor Yellow
-            } else {
-                Write-Host ("Warning: subscribedSkus query failed: {0}" -f $_.Exception.Message) -ForegroundColor Yellow
-            }
-            return $null
-        }
-
-        foreach ($s in @($resp.value)) {
-            $prepaid = 0
-            if ($s.prepaidUnits -and $null -ne $s.prepaidUnits.enabled) { $prepaid = [int]$s.prepaidUnits.enabled }
-            $owned = if ($prepaid -gt 0) { 'Yes' } else { 'No' }
-            $rows += ,[ordered]@{
-                SkuPartNumber = "$($s.skuPartNumber)".Trim()
-                ProductName   = Get-M365ProductName "$($s.skuPartNumber)".Trim()
-                AssignedUnits = $prepaid
-                Owned         = $owned
-            }
-        }
-
-        $uri = if ($resp.PSObject.Properties.Name -contains '@odata.nextLink') { $resp.'@odata.nextLink' } else { $null }
-    }
-
-    $sorted = @($rows | Sort-Object { $_.SkuPartNumber })
-    $sorted | Export-Csv -Path $OutputFile -NoTypeInformation -Encoding UTF8
-    return $sorted
-}
 
 # ----------------------------------------------------------------------------
 # Entitlements mode: run the two exports, write a report, and exit before the
@@ -1066,12 +1199,16 @@ function Export-EsaLicenseInventory {
 if ($IsEntitlements) {
     $graphResource = if ($CloudEnvironment -eq 'AzureUSGovernment') { 'https://graph.microsoft.us' } else { 'https://graph.microsoft.com' }
 
-    # Output file names (param file may override; timestamped like the findings export).
-    $plansBaseName   = if ($parameters.DefenderPlansCSVFileName)   { Get-ExportBaseName $parameters.DefenderPlansCSVFileName }   else { 'Export_Defender_Plans' }
-    $licenseBaseName = if ($parameters.LicenseInventoryCSVFileName){ Get-ExportBaseName $parameters.LicenseInventoryCSVFileName } else { 'Export_License_Inventory' }
+    $plansBaseName   = Get-ExportBaseName $fixedOutputNames.DefenderPlans
+    $licenseBaseName = Get-ExportBaseName $fixedOutputNames.LicenseInventory
     $plansOutputFile   = "$plansBaseName`_$Timestamp.csv"
     $licenseOutputFile = "$licenseBaseName`_$Timestamp.csv"
     $entReportFile     = "Entitlements_$Timestamp.report.txt"
+    if ($AllRunState) {
+        $plansOutputFile = Join-Path $AllRunState.OutputDirectory $plansOutputFile
+        $licenseOutputFile = Join-Path $AllRunState.OutputDirectory $licenseOutputFile
+        $entReportFile = Join-Path $AllRunState.OutputDirectory $entReportFile
+    }
 
     # Which exports to run (default: both).
     $doPlans = $true
@@ -1579,7 +1716,7 @@ try {
                         $exportRow[$column] = if ($value -is [datetime]) { $value.ToString("yyyy-MM-ddTHH:mm:ss.fffffffZ") } else { $value }
                     }
                     $exportRow
-                } | Export-Csv -Path $csvFragment -NoTypeInformation -Append
+                } | Export-Csv -Path $csvFragment -Append
 
                 $retrievedRecords += $batchCount
                 $skip += $pageSize
@@ -1775,7 +1912,7 @@ try {
                         $exportRow[$column] = if ($value -is [datetime]) { $value.ToString("yyyy-MM-ddTHH:mm:ss.fffffffZ") } else { $value }
                     }
                     $exportRow
-                } | Export-Csv -Path $TempOutputFile -NoTypeInformation -Append
+                } | Export-Csv -Path $TempOutputFile -Append
 
                 $retrievedRecords += $batchCount
                 $Skip += $PageSize
@@ -1900,6 +2037,10 @@ if ($preflightSucceeded) {
 }
 if ($riskPreflightSucceeded) {
     $summaryRows += [ordered]@{ Label='Defender CSPM not enabled (still queried):'; Value=$subsNoDefenderCspm.Count; Color=$(if ($subsNoDefenderCspm.Count) { 'Yellow' } else { 'Gray' }) }
+}
+if ($IsRiskBased) {
+    $summaryRows += [ordered]@{ Label='Defender CSPM confirmed enabled:'; Value=$subsDefenderCspm.Count; Color='Green' }
+    $summaryRows += [ordered]@{ Label='Defender CSPM plan evidence unknown:'; Value=$subsUnknownCspm.Count; Color=$(if ($subsUnknownCspm.Count) { 'Yellow' } else { 'Gray' }) }
 }
 # Secure-score visibility: surface the X-of-Y rate explicitly so a 1-of-87 case
 # does not get presented as a tenant-wide average.
@@ -2064,8 +2205,7 @@ try {
     }
     if ($riskPreflightSucceeded -and $subsNoDefenderCspm.Count -gt 0) {
         $reportLines += "SUBSCRIPTIONS WITHOUT DEFENDER CSPM (STILL QUERIED)"
-        $reportLines += "  The Defender CSPM plan is not enabled on these subscriptions (or its plan"
-        $reportLines += "  setting is not visible to the running identity)."
+        $reportLines += "  These subscriptions have an explicit CloudPosture Free pricing record."
         if ($IsAttackPathExport) {
             $reportLines += "  Attack path analysis requires Defender CSPM, so no attack paths are"
             $reportLines += "  expected for them."
@@ -2078,8 +2218,17 @@ try {
         foreach ($subId in $subsNoDefenderCspm) { $reportLines += "  - $subId" }
         $reportLines += ""
     }
+    if ($IsRiskBased -and $subsUnknownCspm.Count -gt 0) {
+        $reportLines += "SUBSCRIPTIONS WITH UNKNOWN DEFENDER CSPM PLAN EVIDENCE"
+        $reportLines += "  The pricing read failed, returned no visible CloudPosture record or an"
+        $reportLines += "  unrecognized tier. These subscriptions are not classified as enabled"
+        $reportLines += "  or disabled. Recommendations are still queried without changing scope."
+        foreach ($subId in $subsUnknownCspm) { $reportLines += "  - $subId" }
+        $reportLines += ""
+    }
     $hasPreflightGap = $preflightSucceeded -and ($subsMcsbNotEnabled.Count -gt 0 -or $subsNoSecurityVisibility.Count -gt 0 -or $subsNoSubscriptionAccess.Count -gt 0)
     if ($riskPreflightSucceeded -and $subsNoDefenderCspm.Count -gt 0) { $hasPreflightGap = $true }
+    if ($IsRiskBased -and $subsUnknownCspm.Count -gt 0) { $hasPreflightGap = $true }
     if (($subsNoData.Count -gt 0 -and -not $IsAttackPathExport) -or $subsPermissionFail.Count -gt 0 -or $hasPreflightGap) {
         $reportLines += "NEXT STEPS"
         $reportLines += "  - Engage the CSA to remediate the gaps listed above before continuing."
@@ -2105,3 +2254,275 @@ try {
     Write-Host ("Warning: failed to write report file: {0}" -f $_.Exception.Message) -ForegroundColor Yellow
 }
 }
+}
+
+function Get-EsaExportSelection {
+    param([scriptblock] $ReadChoice = { Read-Host 'Selection' })
+    Write-Host ''
+    Write-Host 'What would you like to export?' -ForegroundColor Cyan
+    Write-Host '[1] MDC   - Defender for Cloud Secure Score recommendations'
+    Write-Host '[2] MCSB  - Regulatory compliance recommendations'
+    Write-Host '[3] RISK  - Risk-based recommendations, attack paths and CSPM plans'
+    Write-Host '[4] ALL   - MDC + MCSB + RISK + Entitlements'
+    Write-Host '[Q] Cancel'
+    while ($true) {
+        try { $choice = & $ReadChoice } catch { throw 'Export selection is unavailable. Use an explicit export switch in a noninteractive terminal.' }
+        if ($null -eq $choice) { throw 'Export selection is unavailable. No export was started.' }
+        switch (([string]$choice).Trim().ToUpperInvariant()) {
+            { $_ -in @('1', 'MDC') } { return ,@('MDC') }
+            { $_ -in @('2', 'MCSB') } { return ,@('MCSB') }
+            { $_ -in @('3', 'RISK') } { return ,@('RISK') }
+            { $_ -in @('4', 'ALL') } { return ,@('MDC', 'MCSB', 'RISK', 'ENTITLEMENTS') }
+            'Q' { return ,@() }
+        }
+        Write-Host 'Enter 1, 2, 3, 4 or Q.' -ForegroundColor Yellow
+    }
+}
+
+function Get-EsaExportPlan {
+    param([string[]] $Exports, [string] $Root = $PSScriptRoot)
+    $configurations = @{ MDC='MDC_Params.json'; MCSB='MCSB_Params.json'; RISK='MDC_RiskBased_Params.json'; ENTITLEMENTS='Entitlements_Params.json' }
+    $names = @{}
+    $plan = @()
+    foreach ($name in @('MDC', 'MCSB', 'RISK', 'ENTITLEMENTS') | Where-Object { $_ -in $Exports }) {
+        $path = Join-Path $Root $configurations[$name]
+        $configuration = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        $expectedMode = if ($name -eq 'RISK') { 'RiskBased' } elseif ($name -eq 'ENTITLEMENTS') { 'Entitlements' } else { 'Findings' }
+        $modeValue = Get-EsaExportProperty $configuration 'Mode'
+        $configuredMode = if ($modeValue) { [string]$modeValue } else { 'Findings' }
+        if ($configuredMode -ine $expectedMode -or ($name -ne 'ENTITLEMENTS' -and -not $configuration.QueryFile)) { throw "Invalid $name export configuration: $path" }
+        $queries = @(if ($name -ne 'ENTITLEMENTS') { $configuration.QueryFile })
+        $fixedNames = Get-EsaExportOutputNames $configuration
+        $outputs = @(if ($name -eq 'ENTITLEMENTS') { $fixedNames.DefenderPlans; $fixedNames.LicenseInventory } else { $fixedNames.Primary })
+        if ($name -eq 'RISK') {
+            $attackQuery = Get-EsaExportProperty $configuration 'AttackPathsQueryFile'
+            $queries += $(if ($attackQuery) { $attackQuery } else { 'MDC_AttackPaths.kql' })
+            $outputs += $fixedNames.AttackPaths
+        }
+        foreach ($query in $queries) {
+            $queryPath = if (Test-ExportPathRooted $query) { $query } else { Join-Path $Root $query }
+            if (-not (Test-Path -LiteralPath $queryPath -PathType Leaf)) { throw "Query file not found: $queryPath" }
+        }
+        foreach ($output in $outputs) {
+            $base = Get-ExportBaseName $output
+            if ($names.ContainsKey($base) -or $base -ieq 'Export_MDC_CSPMPlans') { throw 'Selected export output filenames must have different nonreserved base names.' }
+            $names[$base] = $true
+        }
+        $scope = @($configuration.SubscriptionIds) -join ', '
+        if ($name -eq 'ENTITLEMENTS') { $scope += '; M365 licenses: tenant-wide' }
+        $plan += New-Object -TypeName PSObject -Property @{ Name=$name; ParameterFile=$path; SubscriptionScope=$scope; Status='Not run'; Reason='' }
+    }
+    if ($plan.Count -eq 0) { throw 'No recognized export was selected.' }
+    return ,$plan
+}
+
+function Connect-EsaExportAccount {
+    param([string] $CloudEnvironment, [string] $TenantId)
+    Write-Host 'Signing out. Please log in to Azure...' -ForegroundColor Cyan
+    Disconnect-AzAccount -ErrorAction SilentlyContinue *>$null
+    Clear-AzContext -Scope Process -Force -ErrorAction SilentlyContinue *>$null
+    $connect = @{ Environment=$CloudEnvironment; ErrorAction='Stop'; WarningAction='SilentlyContinue' }
+    if ($TenantId) { $connect.TenantId=$TenantId }
+    $null = Connect-AzAccount @connect
+    if (-not $TenantId) {
+        $tenants = @(Get-AzTenant -WarningAction SilentlyContinue -ErrorAction Stop | Select-Object Id, Name)
+        if ($tenants.Count -eq 0) { throw 'No tenants found for the signed-in account; no export started.' }
+        if ($tenants.Count -gt 1) {
+            Write-Host "`nAvailable Tenants:" -ForegroundColor Cyan
+            for ($i = 0; $i -lt $tenants.Count; $i++) { Write-Host ("[{0}] {1} ({2})" -f ($i + 1), $tenants[$i].Name, $tenants[$i].Id) }
+            $choice = Read-Host "`nEnter the number of the tenant you want to use"
+            if ($choice -notmatch '^\d+$' -or [int]$choice -lt 1 -or [int]$choice -gt $tenants.Count) { throw 'Invalid tenant selection; no export started.' }
+            $selectedTenant = [string]$tenants[[int]$choice - 1].Id
+            $current = Get-AzContext -ErrorAction Stop
+            if (-not $current -or [string]$current.Tenant.Id -ine $selectedTenant) {
+                Disconnect-AzAccount -ErrorAction SilentlyContinue *>$null
+                $null = Connect-AzAccount -Environment $CloudEnvironment -TenantId $selectedTenant -ErrorAction Stop -WarningAction SilentlyContinue
+            }
+        }
+    }
+    return Get-AzContext -ErrorAction Stop
+}
+
+function Get-EsaExportIdentity {
+    param([string] $CloudEnvironment, [string] $TenantId, [string] $ExpectedAccount, [string[]] $Exports)
+    if ($env:AZUREPS_HOST_ENVIRONMENT -match 'cloud-shell' -or $env:ACC_CLOUD -eq 'true') { throw 'This script must not be executed within Azure Cloud Shell.' }
+    if ($IsLinux -or $IsMacOS) {
+        if ([int](id -u) -eq 0) { throw 'This script must not be run as root.' }
+    } elseif ($ExecutionContext.SessionState.LanguageMode -eq 'ConstrainedLanguage') {
+        $groups = & (Join-Path $env:SystemRoot 'System32\whoami.exe') /groups /fo csv /nh
+        if ($LASTEXITCODE -ne 0) { throw 'Unable to determine Windows elevation status.' }
+        $integrity = [regex]::Match(($groups -join "`n"), 'S-1-16-(\d+)')
+        if (-not $integrity.Success -or [int]$integrity.Groups[1].Value -ge 12288) { throw 'Run the exporter from a non-administrator terminal.' }
+    } else {
+        $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+        if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'This script must not be run as Administrator.' }
+    }
+    foreach ($module in 'Az.Accounts', 'Az.ResourceGraph') { $null=Import-EsaExportModule $module }
+    $context = Get-AzContext -ErrorAction Stop
+    if (-not $context) {
+        $connect = @{ Environment=$CloudEnvironment; ErrorAction='Stop' }
+        if ($TenantId) { $connect.TenantId=$TenantId }
+        $null = Connect-AzAccount @connect
+        $context = Get-AzContext -ErrorAction Stop
+    }
+    while ($true) {
+        if (-not $context) { throw 'No Azure context is available; no export started.' }
+        $contextTenant = [string]$context.Tenant.Id
+        $contextResource = [string](Get-EsaExportProperty $context 'Environment.ResourceManagerUrl')
+        if (-not $contextResource) { $contextResource = if ($CloudEnvironment -eq 'AzureUSGovernment') { 'https://management.usgovcloudapi.net/' } else { 'https://management.azure.com/' } }
+        try {
+            $sessionToken = Get-AzAccessToken -ResourceUrl $contextResource -TenantId $contextTenant -ErrorAction Stop
+            if (-not $sessionToken) { throw 'No Azure token was returned.' }
+        } catch {
+            Write-Warning 'The existing Azure session could not be validated. Sign in again before collection.'
+            $null = Connect-AzAccount -Environment $CloudEnvironment -TenantId $contextTenant -ErrorAction Stop
+            $context = Get-AzContext -ErrorAction Stop
+            if (-not $context) { throw 'No Azure context is available after sign-in; no export started.' }
+        } finally {
+            Remove-Variable sessionToken -ErrorAction SilentlyContinue
+        }
+        $account = [string](Get-EsaExportProperty $context 'Account.Id')
+        if (-not $account) { $account = [string]$context.Account }
+        $tenant = [string]$context.Tenant.Id
+        if (-not $tenant -or -not $account -or ($TenantId -and $tenant -ine $TenantId) -or ($ExpectedAccount -and $account -ine $ExpectedAccount)) { throw 'The Azure account/tenant does not match the requested identity.' }
+        $environment = [string](Get-EsaExportProperty $context 'Environment.Name')
+        if ($environment -and $environment -ine $CloudEnvironment) { throw 'The existing session uses a different Azure cloud.' }
+        $resourceUrl = [string](Get-EsaExportProperty $context 'Environment.ResourceManagerUrl')
+        if (-not $resourceUrl) { $resourceUrl = if ($CloudEnvironment -eq 'AzureUSGovernment') { 'https://management.usgovcloudapi.net/' } else { 'https://management.azure.com/' } }
+        Write-Host ''
+        Write-Host "Account: $account"
+        Write-Host "Tenant:  $tenant"
+        Write-Host ('Exports: ' + ($Exports -join ', '))
+        Write-Host 'Y = continue, n = sign in with another account or tenant, q = cancel'
+        $answer = Read-Host 'Continue with this account and tenant? [Y/n]'
+        if ($null -eq $answer) { throw 'Identity confirmation is unavailable; no export started.' }
+        if ([string]::IsNullOrWhiteSpace($answer) -or $answer -match '^(y|yes)$') {
+            return @{ Account=$account; TenantId=$tenant; ResourceManagerUrl=$resourceUrl; CloudEnvironment=$CloudEnvironment }
+        }
+        if ($answer -notmatch '^(n|no)$') { return $null }
+        $context = Connect-EsaExportAccount -CloudEnvironment $CloudEnvironment -TenantId $TenantId
+    }
+}
+
+function Assert-EsaExportIdentity {
+    param([System.Collections.IDictionary] $Identity)
+    $current = Get-AzContext -ErrorAction Stop
+    $account = [string](Get-EsaExportProperty $current 'Account.Id')
+    if (-not $account) { $account = [string](Get-EsaExportProperty $current 'Account') }
+    $tenant = [string](Get-EsaExportProperty $current 'Tenant.Id')
+    $environment = [string](Get-EsaExportProperty $current 'Environment.Name')
+    $resourceUrl = [string](Get-EsaExportProperty $current 'Environment.ResourceManagerUrl')
+    if (-not $current -or $account -ine $Identity.Account -or $tenant -ine $Identity.TenantId -or ($environment -and $environment -ine $Identity.CloudEnvironment) -or ($resourceUrl -and $resourceUrl.TrimEnd('/') -ine $Identity.ResourceManagerUrl.TrimEnd('/'))) {
+        throw 'Azure context changed during the export run. No further export was started.'
+    }
+}
+
+function Invoke-EsaPlannedMdcExports {
+    param([System.Collections.IDictionary] $State)
+    foreach ($stage in $State.Plan) {
+        Assert-EsaExportIdentity $State.Identity
+        $State.Batch.Step++
+        Write-Host ("[{0}/{1}] Exporting {2}..." -f $State.Batch.Step, $State.Plan.Count, $stage.Name) -ForegroundColor Cyan
+        $stage.Status = 'Running'
+        try {
+            $global:LASTEXITCODE = 0
+            $null = & $PSCommandPath -ParameterFile $stage.ParameterFile -CloudEnvironment $State.Identity.CloudEnvironment -AllRunState $State.Batch
+            if ($LASTEXITCODE -ne 0) { throw "Export exited with code $LASTEXITCODE." }
+            $configuration = Get-Content -LiteralPath $stage.ParameterFile -Raw | ConvertFrom-Json
+            $fixedNames = Get-EsaExportOutputNames $configuration
+            $outputs = @(if ($stage.Name -ne 'ENTITLEMENTS') { $fixedNames.Primary })
+            if ($stage.Name -eq 'RISK') {
+                $outputs += $fixedNames.AttackPaths
+            }
+            $hasGaps = $false
+            if ($stage.Name -eq 'ENTITLEMENTS') {
+                $reportPath = Join-Path $State.Folder ('Entitlements_' + $State.Batch.Timestamp + '.report.txt')
+                if (-not (Test-Path -LiteralPath $reportPath)) { throw "Expected entitlements report is missing: $reportPath" }
+                foreach ($entry in @(
+                    @{ Option='ExportDefenderPlans'; Output=$fixedNames.DefenderPlans },
+                    @{ Option='ExportLicenseInventory'; Output=$fixedNames.LicenseInventory }
+                )) {
+                    $enabled = Get-EsaExportProperty $configuration $entry.Option
+                    if ($null -ne $enabled -and [string]$enabled -ieq 'False') { continue }
+                    $csvPath = Join-Path $State.Folder ((Get-ExportBaseName $entry.Output) + '_' + $State.Batch.Timestamp + '.csv')
+                    if (-not (Test-Path -LiteralPath $csvPath)) {
+                        $hasGaps = $true
+                        $stage.Reason += "Requested output not written: $($entry.Output). "
+                    }
+                }
+            }
+            foreach ($output in $outputs) {
+                $base = Get-ExportBaseName $output
+                $reportPath = Join-Path $State.Folder ($base + '_' + $State.Batch.Timestamp + '.report.txt')
+                if (-not (Test-Path -LiteralPath $reportPath)) { throw "Expected detailed export report is missing: $reportPath" }
+                $failurePath = Join-Path $State.Folder ($base + '_' + $State.Batch.Timestamp + '.failed')
+                $reportText = Get-Content -LiteralPath $reportPath -Raw -ErrorAction Stop
+                $noDataIsGap = $output -ne $fixedNames.AttackPaths -and $reportText -match '(?m)^SUBSCRIPTIONS WITH NO DATA'
+                if ($noDataIsGap -or (Test-Path -LiteralPath $failurePath) -or $reportText -match '(?m)^SUBSCRIPTIONS (?:FAILED|SKIPPED|WITH SECURE SCORE QUERY FAILURE|WITH UNKNOWN DEFENDER CSPM PLAN EVIDENCE|WITHOUT DEFENDER CSPM)') { $hasGaps = $true }
+            }
+            $stage.Status = if ($hasGaps) { 'Completed with gaps' } else { 'Completed' }
+        } catch {
+            $stage.Status = 'Failed'
+            $stage.Reason = $_.Exception.Message
+            Write-Warning ("{0} export failed: {1}" -f $stage.Name, $stage.Reason)
+        }
+        Assert-EsaExportIdentity $State.Identity
+    }
+}
+
+function Invoke-EsaUnifiedExport {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] [string[]] $Exports,
+        [string] $CloudEnvironment = 'AzureCloud',
+        [string] $TenantId,
+        [string] $ExpectedAccount,
+        [string] $OutputFolder
+    )
+    $plan = Get-EsaExportPlan $Exports
+    foreach ($stage in $plan) { Write-Host ("{0} scope: {1}" -f $stage.Name, $stage.SubscriptionScope) }
+    $now = Get-Date
+    if (-not $OutputFolder) { $OutputFolder = Join-Path $PSScriptRoot ('exports\' + $now.ToString('yyyy-MM-dd_HH-mm-ss')) }
+    if (Test-Path -LiteralPath $OutputFolder) { throw 'Export run folder already exists. Use a new folder; nothing was overwritten.' }
+    $identity = Get-EsaExportIdentity -CloudEnvironment $CloudEnvironment -TenantId $TenantId -ExpectedAccount $ExpectedAccount -Exports @($plan.Name)
+    if (-not $identity) { Write-Host 'Export cancelled. No collection started.'; return }
+    New-Item -ItemType Directory -Path $OutputFolder -Force -ErrorAction Stop | Out-Null
+    $folder = (Resolve-Path -LiteralPath $OutputFolder -ErrorAction Stop).Path
+    $batch = @{ Context=$identity; Timestamp=$now.ToString('yyyyMMdd_HHmmss'); OutputDirectory=$folder; Step=0; Total=$plan.Count }
+    $orchestrationState = @{ Plan=$plan; Identity=$identity; Folder=$folder; Batch=$batch }
+    Write-Host "Output folder: $folder" -ForegroundColor Cyan
+    try {
+        Invoke-EsaPlannedMdcExports $orchestrationState
+    } finally {
+        $summary = @('EXPORT RUN SUMMARY', "Output folder: $folder")
+        foreach ($stage in $plan) {
+            if ($stage.Status -eq 'Running') { $stage.Status='Aborted' }
+            $line = '{0,-6} {1}' -f $stage.Name, $stage.Status
+            if ($stage.Reason) { $line += ' - ' + $stage.Reason }
+            Write-Host $line
+            $summary += $line
+        }
+        $summary | Add-Content -LiteralPath (Join-Path $folder 'export_run.log') -Encoding utf8 -ErrorAction Stop
+        Write-Host "Output folder: $folder" -ForegroundColor Cyan
+    }
+    return (New-Object -TypeName PSObject -Property @{ OutputFolder=$folder; Stages=@($plan) })
+}
+
+if ($MyInvocation.InvocationName -eq '.') { return }
+
+if ($All -and ($ParameterFile -or $AllRunState)) { throw '-All cannot be combined with a single parameter file or internal run state.' }
+$selection = @()
+foreach ($name in @('MDC', 'MCSB', 'RISK')) { if ($name -in $PSBoundParameters.Keys -and $PSBoundParameters[$name]) { $selection += $name } }
+if ($ParameterFile -or $AllRunState) {
+    if ($All -or $selection.Count -gt 0) { throw 'ParameterFile/internal run state cannot be combined with export-selection switches.' }
+    Invoke-EsaMdcExportStage -ParameterFile $ParameterFile -CloudEnvironment $CloudEnvironment -AllRunState $AllRunState
+    return
+}
+if ($All) {
+    if ($selection.Count) { throw '-All cannot be combined with individual export-selection switches.' }
+    $selection = @('MDC','MCSB','RISK','ENTITLEMENTS')
+} elseif ($selection.Count -eq 0) {
+    $selection = Get-EsaExportSelection
+    if ($selection.Count -eq 0) { Write-Host 'Export cancelled. No collection started.'; return }
+}
+$null = Invoke-EsaUnifiedExport -Exports $selection -CloudEnvironment $CloudEnvironment -TenantId $TenantId -ExpectedAccount $ExpectedAccount -OutputFolder $OutputFolder

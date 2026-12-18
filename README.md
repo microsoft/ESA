@@ -24,7 +24,7 @@ This repository contains the necessary files for collecting security and complia
 
 ## Required PowerShell Modules
 
-> ⚠️ The script has only been tested with PowerShell 7.x.
+> ⚠️ The script requires PowerShell 7 or later.
 
 
 This script requires the following Azure PowerShell modules:
@@ -32,18 +32,31 @@ This script requires the following Azure PowerShell modules:
 - `Az.Accounts`  
 - `Az.ResourceGraph`
 
-The script checks for the required modules at startup. If any are missing, it will offer to install them for you (CurrentUser scope, no admin rights required). You can also install them manually:
+The script checks for the required modules at startup. If any are missing, it downloads them automatically (no admin rights required). You can also install them manually:
 ```powershell
 Install-Module Az.Accounts, Az.ResourceGraph -Scope CurrentUser -Force
 ```
 
-> **Optional (parallel mode only):** If you enable `"Parallel": true` (see below), the script also needs the `ThreadJob` module. It will detect and offer to install it on first use - no manual setup required.
+> **Optional (parallel mode only):** If you enable `"Parallel": true` (see below), the script also needs the `ThreadJob` module. If it is missing, the script downloads it automatically - no manual setup required.
 
 **Language modes:** Constrained Language Mode (CLM) is supported for serial exports, including `-All`, on PowerShell 7 or later. **Only parallel execution requires FullLanguage Mode (FLM).** Keep `"Parallel": false` when using CLM.
 
 ## Usage
 
-To run the script, pass the path to a JSON parameter file:
+Run the script without parameters and choose what to export from the menu, or select the exports directly:
+
+```powershell
+.\ESA_MDC_DataExport.ps1
+.\ESA_MDC_DataExport.ps1 -All
+.\ESA_MDC_DataExport.ps1 -MDC
+.\ESA_MDC_DataExport.ps1 -MCSB
+.\ESA_MDC_DataExport.ps1 -RISK
+.\ESA_MDC_DataExport.ps1 -All -CloudEnvironment AzureUSGovernment
+```
+
+`-All` runs the MDC, MCSB, risk-based and entitlements exports one after the other with a single sign-in. All files get the same timestamp and are written to a new folder `exports\<yyyy-MM-dd_HH-mm-ss>` next to the script, together with a summary of the run in `export_run.log`. Use `-OutputFolder <path>` to write to a different new folder.
+
+You can still run a single export by passing the path to a JSON parameter file. The files are then written to the current folder:
 
 ```powershell
 .\ESA_MDC_DataExport.ps1 <ParameterFile>
@@ -52,18 +65,25 @@ To run the script, pass the path to a JSON parameter file:
 .\ESA_MDC_DataExport.ps1 MDC_RiskBased_Params.json
 .\ESA_MDC_DataExport.ps1 MCSB_Params.json
 .\ESA_MDC_DataExport.ps1 Entitlements_Params.json
-.\ESA_MDC_DataExport.ps1 -All
 .\ESA_MDC_DataExport.ps1 -CloudEnvironment AzureUSGovernment MDC_Params.json
 .\ESA_MDC_DataExport.ps1 -CloudEnvironment AzureUSGovernment MCSB_Params.json
 ```
 
-If you run the script without any parameters, a help message will be displayed.
+**Output files:** The file names are set by the script and can no longer be changed in the parameter files. A timestamp is added automatically:
 
-To export MDC, MCSB and the risk-based recommendations, run the script once with each parameter file, or run it once with `-All`. `-All` runs `MDC_Params.json`, `MCSB_Params.json` and `MDC_RiskBased_Params.json` one after the other with a single sign-in, and writes all files with the same timestamp to the current folder. It does not include the entitlements export.
+| Export | File |
+|--------|------|
+| MDC | `Export_MDC_Recommendations_<timestamp>.csv` |
+| MCSB | `Export_MCSB_Compliance_<timestamp>.csv` |
+| Risk-based recommendations | `Export_MDC_RiskBased_Recommendations_<timestamp>.csv` |
+| Attack paths | `Export_MDC_AttackPaths_<timestamp>.csv` |
+| Defender CSPM plan per subscription | `Export_MDC_CSPMPlans_<timestamp>.csv` |
+| Defender for Cloud plans (entitlements) | `Export_Defender_Plans_<timestamp>.csv` |
+| License inventory (entitlements) | `Export_License_Inventory_<timestamp>.csv` |
 
-**Risk-based export:** `MDC_RiskBased_Params.json` exports the Defender for Cloud risk-based recommendations (`Export_MDC_RiskBased_Recommendations_<timestamp>.csv`) and the related attack paths (`Export_MDC_AttackPaths_<timestamp>.csv`). Risk levels and attack paths require the **Defender CSPM** plan; recommendations of subscriptions without it are exported with the risk level `Not evaluated`. Before querying, the script checks which subscriptions have Defender CSPM enabled. All subscriptions are queried; those without Defender CSPM are listed in the summary and the report.
+**Risk-based export:** `MDC_RiskBased_Params.json` exports the Defender for Cloud risk-based recommendations (`Export_MDC_RiskBased_Recommendations_<timestamp>.csv`) and the related attack paths (`Export_MDC_AttackPaths_<timestamp>.csv`). Risk levels and attack paths require the **Defender CSPM** plan; recommendations of subscriptions without it are exported with the risk level `Not evaluated`. Before querying, the script checks which subscriptions have Defender CSPM enabled. All subscriptions are queried; those without Defender CSPM are listed in the summary and the report. The result of this check is also written to `Export_MDC_CSPMPlans_<timestamp>.csv`; keep this file together with the two risk-based files.
 
-**Optional entitlements export:** Run the script a third time with `Entitlements_Params.json` to capture licensing context in two CSV files:
+**Entitlements export:** Included in `-All`. To export only the entitlements, run the script with `Entitlements_Params.json`. It captures licensing context in two CSV files:
 
 - **Defender for Cloud plans** (`Export_Defender_Plans_<timestamp>.csv`) - which Microsoft Defender for Cloud plans are enabled in every in-scope subscription, read in one pass from Azure Resource Graph. Columns: `PlanName, SubPlan, PricingTier, Enabled, Scope` (the `Scope` column holds the subscription ID, so a plan enabled in *N* subscriptions appears on *N* rows).
 - **Microsoft 365 license inventory** (`Export_License_Inventory_<timestamp>.csv`) - the SKUs the tenant already owns, read from Microsoft Graph (`/v1.0/subscribedSkus`). Columns: `SkuPartNumber, ProductName, AssignedUnits, Owned`.
@@ -72,7 +92,7 @@ Both exports are **optional and best-effort**: they are independent (if one is n
 
 **Retry Logic:** The script retries transient Azure Resource Graph failures automatically. General transient failures (`GatewayTimeout`, `InternalServerError`, `ServiceUnavailable`, network errors, TLS resets) use *exponential backoff* with up to 3 retries (delays of 4 / 8 / 16 seconds). Resource Graph throttling (`RateLimiting`, `TooManyRequests`) uses a more patient *linear* policy with up to 10 retries (delays of 5, 10, 15, … seconds) before a subscription is marked as failed. Status messages are shown during retries.
 
-**Parallel Execution (opt-in, EXPERIMENTAL):** By default the script processes subscriptions one at a time using the supported serial path (works on Windows PowerShell 5.1 and PowerShell 7+; CLM requires PowerShell 7+). To speed up large tenants, set `"Parallel": true` in the JSON parameter file - the script auto-sizes the worker pool based on the number of subscriptions. The parallel path is **experimental** and requires **PowerShell 7 or later**, **FullLanguage Mode (FLM)** and the `ThreadJob` module (the script will offer to install it if missing). **Parallel execution is not supported in CLM.** Each worker writes its own temporary CSV fragment; the script merges them into the final CSV in original subscription order after all workers finish. Per-subscription console output is **streamed live** as workers emit it, so lines from different subscriptions may interleave - each line carries the subscription ID so the output stays parseable. A `Write-Progress` bar shows live `done / in-flight` counts together with a per-worker label (e.g. `#2(page 8/14)`) so forward motion is visible across all in-flight workers.
+**Parallel Execution (opt-in, EXPERIMENTAL):** By default the script processes subscriptions one at a time using the supported serial path (PowerShell 7 or later, including CLM). To speed up large tenants, set `"Parallel": true` in the JSON parameter file - the script auto-sizes the worker pool based on the number of subscriptions. The parallel path is **experimental** and requires **PowerShell 7 or later**, **FullLanguage Mode (FLM)** and the `ThreadJob` module (downloaded automatically if missing). **Parallel execution is not supported in CLM.** Each worker writes its own temporary CSV fragment; the script merges them into the final CSV in original subscription order after all workers finish. Per-subscription console output is **streamed live** as workers emit it, so lines from different subscriptions may interleave - each line carries the subscription ID so the output stays parseable. A `Write-Progress` bar shows live `done / in-flight` counts together with a per-worker label (e.g. `#2(page 8/14)`) so forward motion is visible across all in-flight workers.
 
 **Error Logging:** If any errors occur during the execution of the KQL query, they will be logged in a file with the `.failed` extension.
 
@@ -113,7 +133,6 @@ This JSON file defines input parameters for the `ESA_MDC_DataExport.ps1` script 
 
 ```json
 {
-  "CSVFileName": "Export_MDC_Recommendations.csv",
   "QueryFile": "MDC.kql",
   "SubscriptionIds": ["*"],
   "Parallel": false,
@@ -122,10 +141,9 @@ This JSON file defines input parameters for the `ESA_MDC_DataExport.ps1` script 
     { "Label": "Microsoft Cloud Security Benchmark overview",          "Url": "https://learn.microsoft.com/en-us/security/benchmark/azure/overview" }
   ],
   "_comments": {
-    "CSVFileName": "Final CSV output file for Power BI import",
     "QueryFile": "KQL Query file. Do not change!",
     "SubscriptionIds": "Comma-separated subscription IDs or '*' for all available subscriptions. If you specify specific subscriptions, ensure you connect to the correct tenant (if you have access to multiple tenants) during script execution. If you don't have access to some subscriptions, the script will continue with the remaining ones.",
-    "Parallel": "Default false. Set to true to query subscriptions in parallel for faster runs on large tenants - the script auto-sizes the worker pool. EXPERIMENTAL: requires PowerShell 7+ AND the 'ThreadJob' module (the script will offer to install it).",
+    "Parallel": "Default false. Set to true to query subscriptions in parallel for faster runs on large tenants - the script auto-sizes the worker pool. EXPERIMENTAL: requires PowerShell 7+ and the 'ThreadJob' module (downloaded automatically if missing).",
     "RemediationUrls": "Optional. Links shown in the CSA remediation guidance block (and the report file) when data quality gaps are detected. Each entry needs a Label and a Url. Leave the array empty to suppress the reference list."
   }
 }
@@ -133,10 +151,9 @@ This JSON file defines input parameters for the `ESA_MDC_DataExport.ps1` script 
 
 | **Parameter**     | **Description**                                                                                                                                                                                                                                                                            |
 |-------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `CSVFileName`     | The name of the file containing the exported MDC recommendations. This file needs to be imported into the Power BI report. You may change it, but it is recommended to keep the default value.                                                                                            |
 | `QueryFile`       | The file containing the KQL query. **Do not modify.**                                                                                                                                                                                                                                      |
 | `SubscriptionIds` | To export data for all available subscriptions, keep the default value `'*'`. Otherwise, specify the subscription IDs to be exported. Example: `["09b43e75...", "4fc2c46b...", ...]`<br>If you don’t have access to some subscriptions, the script will continue with the remaining ones. |
-| `Parallel`       | Default `false` (serial). Set to `true` to query subscriptions in parallel for faster runs on large tenants - the script auto-sizes the worker pool. **EXPERIMENTAL** and requires **PowerShell 7+** plus the `ThreadJob` module (the script will offer to install it if missing). Not supported on Windows PowerShell 5.1.      |
+| `Parallel`       | Default `false` (serial). Set to `true` to query subscriptions in parallel for faster runs on large tenants - the script auto-sizes the worker pool. **EXPERIMENTAL** and requires **PowerShell 7+** plus the `ThreadJob` module (downloaded automatically if missing).      |
 | `RemediationUrls` | Optional. Array of `{Label, Url}` entries shown in the CSA remediation guidance block (and the report file) when data quality gaps are detected. Leave empty to suppress the reference list.                                                                                              |
 
 
@@ -151,7 +168,6 @@ This JSON file defines input parameters for the `ESA_MDC_DataExport.ps1` script 
 
 ```json
 {
-  "CSVFileName": "Export_MCSB_Compliance.csv",
   "QueryFile": "MCSB.kql",
   "SubscriptionIds": ["*"],
   "Parallel": false,
@@ -160,10 +176,9 @@ This JSON file defines input parameters for the `ESA_MDC_DataExport.ps1` script 
     { "Label": "Microsoft Cloud Security Benchmark overview",          "Url": "https://learn.microsoft.com/en-us/security/benchmark/azure/overview" }
   ],
   "_comments": {
-    "CSVFileName": "Final CSV output file for Power BI import",
     "QueryFile": "KQL Query file. Do not change!",
     "SubscriptionIds": "Comma-separated subscription IDs or '*' for all available subscriptions. If you specify specific subscriptions, ensure you connect to the correct tenant (if you have access to multiple tenants) during script execution. If you don't have access to some subscriptions, the script will continue with the remaining ones.",
-    "Parallel": "Default false. Set to true to query subscriptions in parallel for faster runs on large tenants - the script auto-sizes the worker pool. EXPERIMENTAL: requires PowerShell 7+ AND the 'ThreadJob' module (the script will offer to install it).",
+    "Parallel": "Default false. Set to true to query subscriptions in parallel for faster runs on large tenants - the script auto-sizes the worker pool. EXPERIMENTAL: requires PowerShell 7+ and the 'ThreadJob' module (downloaded automatically if missing).",
     "RemediationUrls": "Optional. Links shown in the CSA remediation guidance block (and the report file) when data quality gaps are detected. Each entry needs a Label and a Url. Leave the array empty to suppress the reference list."
   }
 }
@@ -173,10 +188,9 @@ This JSON file defines input parameters for the `ESA_MDC_DataExport.ps1` script 
 
 | **Parameter**      | **Description**                                                                                                                                                                                                                                                                            |
 |--------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `CSVFileName`      | The name of the file containing the exported MCSB recommendations. This file needs to be imported into the Power BI report. You may change it, but it is recommended to keep the default value.                                                                                          |
 | `QueryFile`        | The file containing the KQL query. **Do not modify.**                                                                                                                                                                                                                                      |
 | `SubscriptionIds`  | To export data for all available subscriptions, keep the default value `'*'`. Otherwise, specify the subscription IDs to be exported. Example: `["09b43e75...", "4fc2c46b...", ...]`<br>If you don’t have access to some subscriptions, the script will continue with the remaining ones. |
-| `Parallel`         | Default `false` (serial). Set to `true` to query subscriptions in parallel for faster runs on large tenants - the script auto-sizes the worker pool. **EXPERIMENTAL** and requires **PowerShell 7+** plus the `ThreadJob` module (the script will offer to install it if missing). Not supported on Windows PowerShell 5.1.      |
+| `Parallel`         | Default `false` (serial). Set to `true` to query subscriptions in parallel for faster runs on large tenants - the script auto-sizes the worker pool. **EXPERIMENTAL** and requires **PowerShell 7+** plus the `ThreadJob` module (downloaded automatically if missing).      |
 | `RemediationUrls`  | Optional. Array of `{Label, Url}` entries shown in the CSA remediation guidance block (and the report file) when data quality gaps are detected. Leave empty to suppress the reference list.                                                                                              |
 
 # Script Parameter File: `MDC_RiskBased_Params.json`
@@ -186,9 +200,7 @@ This JSON file defines input parameters for the `ESA_MDC_DataExport.ps1` script 
 ```json
 {
     "Mode": "RiskBased",
-    "CSVFileName": "Export_MDC_RiskBased_Recommendations.csv",
     "QueryFile": "MDC_RiskBased.kql",
-    "AttackPathsCSVFileName": "Export_MDC_AttackPaths.csv",
     "AttackPathsQueryFile": "MDC_AttackPaths.kql",
     "SubscriptionIds": ["*"],
     "Parallel": false,
@@ -197,12 +209,10 @@ This JSON file defines input parameters for the `ESA_MDC_DataExport.ps1` script 
     ],
     "_comments": {
         "Mode": "RiskBased. Do not change!",
-        "CSVFileName": "Final CSV output file for Power BI import",
         "QueryFile": "KQL Query file. Do not change!",
-        "AttackPathsCSVFileName": "Final CSV output file with the attack paths for Power BI import",
         "AttackPathsQueryFile": "KQL Query file for the attack paths. Do not change!",
         "SubscriptionIds": "Comma-separated subscription IDs or '*' for all available subscriptions. If you specify specific subscriptions, ensure you connect to the correct tenant (if you have access to multiple tenants) during script execution. If you don't have access to some subscriptions, the script will continue with the remaining ones.",
-        "Parallel": "Default false. Set to true to query subscriptions in parallel for faster runs on large tenants - the script auto-sizes the worker pool. EXPERIMENTAL: requires PowerShell 7+ AND the 'ThreadJob' module (the script will offer to install it).",
+        "Parallel": "Default false. Set to true to query subscriptions in parallel for faster runs on large tenants - the script auto-sizes the worker pool. EXPERIMENTAL: requires PowerShell 7+ and the 'ThreadJob' module (downloaded automatically if missing).",
         "RemediationUrls": "Optional. Links shown in the CSA remediation guidance block (and the report file) when data quality gaps are detected. Each entry needs a Label and a Url. Leave the array empty to suppress the reference list."
     }
 }
@@ -211,9 +221,7 @@ This JSON file defines input parameters for the `ESA_MDC_DataExport.ps1` script 
 | **Parameter**            | **Description**                                                                                                                                       |
 |--------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `Mode`                   | Must be `"RiskBased"` to run this export.                                                                                                             |
-| `CSVFileName`            | The name of the file containing the exported risk-based recommendations. This file needs to be imported into the Power BI report. Keep the default value. |
 | `QueryFile`              | The file containing the KQL query for the recommendations. **Do not modify.**                                                                         |
-| `AttackPathsCSVFileName` | The name of the file containing the exported attack paths. It is written with the same timestamp and imported into the Power BI report together with the recommendations. Keep the default value. |
 | `AttackPathsQueryFile`   | The file containing the KQL query for the attack paths. **Do not modify.**                                                                            |
 | `SubscriptionIds`        | Same as for `MDC_Params.json`.                                                                                                                         |
 | `Parallel`               | Same as for `MDC_Params.json`.                                                                                                                         |
@@ -226,8 +234,6 @@ This JSON file drives the **optional entitlements export** (`"Mode": "Entitlemen
 ```json
 {
   "Mode": "Entitlements",
-  "DefenderPlansCSVFileName": "Export_Defender_Plans.csv",
-  "LicenseInventoryCSVFileName": "Export_License_Inventory.csv",
   "SubscriptionIds": ["*"],
   "ExportDefenderPlans": true,
   "ExportLicenseInventory": true
@@ -237,8 +243,6 @@ This JSON file drives the **optional entitlements export** (`"Mode": "Entitlemen
 | **Parameter**                 | **Description**                                                                                                                                                                             |
 |-------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `Mode`                        | Must be `"Entitlements"` to run this export path. Omitting it runs the standard MDC/MCSB findings export.                                                                                  |
-| `DefenderPlansCSVFileName`    | Base name for the Defender for Cloud plans CSV; a timestamp is appended automatically. Columns: `PlanName, SubPlan, PricingTier, Enabled, Scope` (`Scope` = subscription ID).              |
-| `LicenseInventoryCSVFileName` | Base name for the Microsoft 365 license inventory CSV; a timestamp is appended automatically. Columns: `SkuPartNumber, ProductName, AssignedUnits, Owned`.                                 |
 | `SubscriptionIds`             | `'*'` for all subscriptions in the selected tenant, or an explicit list. Defender plans are read from every listed subscription; the license inventory is tenant-wide regardless.          |
 | `ExportDefenderPlans`         | Default `true`. Set to `false` to skip the Defender for Cloud plans export.                                                                                                                |
 | `ExportLicenseInventory`      | Default `true`. Set to `false` to skip the Microsoft 365 license inventory export.                                                                                                         |
