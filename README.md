@@ -137,7 +137,7 @@ This JSON file defines input parameters for the `ESA_MDC_DataExport.ps1` script 
   "SubscriptionIds": ["*"],
   "Parallel": false,
   "RemediationUrls": [
-    { "Label": "Onboard Defender for Cloud at management group level", "Url": "https://learn.microsoft.com/en-us/azure/defender-for-cloud/enable-defender-for-cloud-management-groups" },
+    { "Label": "Onboard Defender for Cloud at management group level", "Url": "https://learn.microsoft.com/en-us/azure/defender-for-cloud/onboard-management-group" },
     { "Label": "Microsoft Cloud Security Benchmark overview",          "Url": "https://learn.microsoft.com/en-us/security/benchmark/azure/overview" }
   ],
   "_comments": {
@@ -172,7 +172,7 @@ This JSON file defines input parameters for the `ESA_MDC_DataExport.ps1` script 
   "SubscriptionIds": ["*"],
   "Parallel": false,
   "RemediationUrls": [
-    { "Label": "Onboard Defender for Cloud at management group level", "Url": "https://learn.microsoft.com/en-us/azure/defender-for-cloud/enable-defender-for-cloud-management-groups" },
+    { "Label": "Onboard Defender for Cloud at management group level", "Url": "https://learn.microsoft.com/en-us/azure/defender-for-cloud/onboard-management-group" },
     { "Label": "Microsoft Cloud Security Benchmark overview",          "Url": "https://learn.microsoft.com/en-us/security/benchmark/azure/overview" }
   ],
   "_comments": {
